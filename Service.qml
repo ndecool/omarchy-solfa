@@ -77,6 +77,19 @@ Item {
   property var player: ({})
   property int queueVersion: 0
   property string lastError: ""
+  // Where the sound goes (bridge Audio.describe): the outputs PipeWire has,
+  // AirPlay speakers included while discovery runs, the chosen one, the one
+  // playing now and what it adds to the delay.
+  property var audio: ({ available: false, outputs: [], chosen: "", found: true, current: "", default: "", latencyMs: 0, airplay: "off" })
+  // What the output plays late, that the page's clock does not know: the
+  // synced lyrics wait for it (an AirPlay speaker plays ~2 s behind).
+  readonly property int outputLatencyMs: bridgeUp ? (Number(audio.latencyMs) || 0) : 0
+  // The output playing now, when it is not the system's default one (the
+  // panel names it): null otherwise.
+  readonly property var otherOutput: {
+    if (!bridgeUp || !audio.available || !audio.current || audio.current === audio.default) return null
+    return (audio.outputs || []).find(function (o) { return o.name === audio.current }) || null
+  }
 
   readonly property bool bridgeUp: sock.connected
   readonly property bool ready: bridgeUp && engine.status === "ready" && (!account.host || account.host === "music.youtube.com")
@@ -254,7 +267,7 @@ Item {
   // "changes" when this Service is created (its empty default is
   // evaluated), and the bridge would be started, or asked to quit, under
   // defaults nobody chose.
-  onSettingsChanged: { if (root.settingsLoaded) root.maybeRestartBridge(); root.sendEq(); root.sendStart() }
+  onSettingsChanged: { if (root.settingsLoaded) root.maybeRestartBridge(); root.sendEq(); root.sendStart(); root.sendAudio() }
   onReadyChanged: {
     if (root.ready && root.signInWhenUp) { root.signInWhenUp = false; if (!root.signedIn) root.signIn() }
     if (root.ready) { root.sendEq(); root.settled = false; root.queueEmpty = false; settleTimer.restart(); root.probeQueue() }
@@ -431,6 +444,8 @@ Item {
         root.request("ui.attach", {})
         root.sendEq()
         root.sendStart()
+        root.sentOutput = null
+        root.sendAudio()
       } else {
         root.failAll("bridge-down")
         // H1: the bridge was running and dropped (crash, OOM kill, a unit
@@ -506,6 +521,7 @@ Item {
         root.queueVersion = (msg.data && msg.data.version) || 0
         root.queueChanged()
         break
+      case "audio": root.audio = msg.data || root.audio; break
     }
   }
 
@@ -573,6 +589,25 @@ Item {
   function startVolumeArg() { return Model.startVolumeFor(root.setting("startVolume", "last")) }
   function sendStart() {
     if (sock.connected && root.settingsLoaded) root.request("start.set", { paused: !!root.setting("startPaused", false), volume: root.startVolumeArg() })
+  }
+
+  // ------------------------------------------------------------------ audio output
+
+  // The chosen output (setting audioOutput, a PipeWire sink name; "" the
+  // default) goes to the bridge once it is up and whenever it changes: the
+  // bridge puts the engine's sound there, now and whenever it comes back.
+  property var sentOutput: null
+  function sendAudio() {
+    if (!sock.connected || !root.settingsLoaded) return
+    var name = String(root.setting("audioOutput", ""))
+    if (name === root.sentOutput) return
+    root.sentOutput = name
+    root.request("audio.set", { output: name }, function (r) { if (r.ok && r.data) root.audio = r.data })
+  }
+  function chooseOutput(name) { root.saveSetting("audioOutput", String(name || "")) }
+  // The picker is open: AirPlay speakers are looked for until it closes.
+  function watchOutputs(open) {
+    root.request("audio.watch", { open: !!open }, function (r) { if (r.ok && r.data) root.audio = r.data })
   }
 
   // ------------------------------------------------------------------ actions

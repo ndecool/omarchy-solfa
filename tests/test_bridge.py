@@ -116,11 +116,33 @@ class BridgeTest(unittest.TestCase):
         fake_ctl.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + str(self.hyprlog) + "\n"
                             "case \"$1\" in -j) printf '%s' \"$(cat " + str(self.tmp) + "/\"$2\".json 2>/dev/null || echo '[]')\";; esac\n")
         fake_ctl.chmod(0o755)
+        # PipeWire, faked: `pactl` logs every call and answers from files in
+        # tmp (sinks.json, sink-inputs.json, modules.json, default-sink);
+        # `subscribe` follows pactl-events; `pw-metadata` only logs. Never the
+        # real sound server.
+        self.pactl_log = self.tmp / "pactl.log"
+        self.meta_log = self.tmp / "pw-metadata.log"
+        (self.tmp / "pactl-events").touch()
+        fake_pactl = self.tmp / "pactl"
+        fake_pactl.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + str(self.pactl_log) + "\n"
+                              "t=" + str(self.tmp) + "\n"
+                              "case \"$*\" in\n"
+                              "  '-f json list '*) cat \"$t/$4.json\" 2>/dev/null || echo '[]';;\n"
+                              "  get-default-sink) cat \"$t/default-sink\" 2>/dev/null;;\n"
+                              "  'load-module module-raop-discover') echo 536870999;;\n"
+                              "  subscribe) exec tail -n 0 --pid=$PPID -f \"$t/pactl-events\";;\n"
+                              "esac\n")
+        fake_pactl.chmod(0o755)
+        fake_meta = self.tmp / "pw-metadata"
+        fake_meta.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + str(self.meta_log) + "\n")
+        fake_meta.chmod(0o755)
         self.events = FakeHyprEvents(self.rt / "hypr.sock")
         self.env = dict(os.environ,
                         SOLFA_RUNTIME_DIR=str(self.rt / "solfa"), SOLFA_PROFILE_DIR=str(self.profile),
                         SOLFA_STATE_DIR=str(self.tmp / "state"), SOLFA_CACHE_DIR=str(self.tmp / "cache"),
                         SOLFA_BROWSER=str(FAKE), SOLFA_HYPRCTL=str(fake_ctl), SOLFA_HYPR_EVENTS=str(self.rt / "hypr.sock"),
+                        SOLFA_PACTL=str(fake_pactl), SOLFA_PW_METADATA=str(fake_meta),
+                        SOLFA_RAOP_MODULE_FILE=str(self.tmp / "libpipewire-module-raop-discover.so"),
                         SOLFA_CHECK_EVERY="2", SOLFA_SIGNIN_COOLDOWN="0")
         self.env.pop("SOLFA_NO_LAUNCH", None)
         self.proc = None
@@ -1594,6 +1616,159 @@ class BridgeTest(unittest.TestCase):
         time.sleep(2)
         self.assertNotIn(("play", {"videoId": "EEEEEEEEEEE"}), self.ops_since(mark))
 
+    # ---- audio output (a fake PipeWire: see setUp)
+
+    SPEAKER = "alsa_output.pci.HiFi__Speaker__sink"
+    SONOS = "raop_sink.Sonos-F0F6C1878B22.local.192.168.1.214.7000"
+
+    def pipewire(self, sinks=("speaker", "sonos"), engine_on=61, modules=(), airplay=True):
+        """What the fake pactl answers: the speaker (index 61) and the Sonos
+        (1614), the engine's stream (object 92, on `engine_on`) next to a
+        stream of the user's own Chromium (object 77)."""
+        known = {"speaker": {"index": 61, "name": self.SPEAKER, "description": "Speaker", "properties": {"object.serial": "61"}},
+                 "sonos": {"index": 1614, "name": self.SONOS, "description": "Salon",
+                           "properties": {"object.serial": "1614", "sess.media": "raop", "sess.latency.msec": 250}}}
+        (self.tmp / "sinks.json").write_text(json.dumps([known[s] for s in sinks]))
+        inputs = [{"index": 900, "sink": 61, "properties": {"application.name": "Chromium", "object.id": "77"}}]
+        if engine_on is not None:
+            inputs.append({"index": 901, "sink": engine_on,
+                           "properties": {"application.id": "io.github.sirallap.solfa", "application.name": "Solfa", "object.id": "92"}})
+        (self.tmp / "sink-inputs.json").write_text(json.dumps(inputs))
+        (self.tmp / "modules.json").write_text(json.dumps([{"index": i, "name": n} for i, n in modules]))
+        (self.tmp / "default-sink").write_text(self.SPEAKER + "\n")
+        module = pathlib.Path(self.env["SOLFA_RAOP_MODULE_FILE"])
+        if airplay:
+            module.touch()
+        else:
+            module.unlink(missing_ok=True)
+
+    def pactl_calls(self):
+        """The calls that change something (no listings, no subscribe)."""
+        try:
+            return [l for l in self.pactl_log.read_text().splitlines()
+                    if not l.startswith("-f json list") and l not in ("get-default-sink", "subscribe")]
+        except OSError:
+            return []
+
+    def meta_calls(self):
+        try:
+            return self.meta_log.read_text().splitlines()
+        except OSError:
+            return []
+
+    def test_the_engine_plays_under_its_own_audio_id_and_the_signin_window_does_not(self):
+        c = self.start()
+        self.wait_ready(c)
+        self.assertEqual((self.profile / "fake-engine-audio").read_text(),
+                         'application.id="io.github.sirallap.solfa" application.name="Solfa"')
+        self.assertEqual(self.pactl_calls(), [], "nothing touches PipeWire before the shell asks")
+
+    def test_a_chosen_airplay_speaker_gets_the_engine_stream_only(self):
+        self.pipewire()
+        c = self.start()
+        self.wait_ready(c)
+        # Chosen when it had another address: the speaker is matched without it.
+        r = c.call("audio.set", {"output": "raop_sink.Sonos-F0F6C1878B22.local.192.168.1.20.7000"})
+        self.assertTrue(r["ok"], r)
+        d = r["data"]
+        self.assertEqual((d["chosen"], d["found"], d["current"], d["latencyMs"]),
+                         ("raop_sink.Sonos-F0F6C1878B22.local", True, self.SONOS, 1750))
+        self.assertEqual([o["label"] for o in d["outputs"]], ["Speaker", "Salon"])
+        # (The fake never moves the stream: the same route may be set again.)
+        self.assertEqual(set(self.meta_calls()), {"92 target.object 1614 Spa:Id"}, "the user's own Chromium (77) is left alone")
+        self.assertIn("load-module module-raop-discover", self.pactl_calls(), "the speaker exists only while discovery runs")
+        # Back to the default output: the route is cleared (it follows the system again) and discovery goes.
+        self.pipewire(engine_on=1614)
+        d = c.call("audio.set", {"output": ""})["data"]
+        self.assertEqual(self.meta_calls()[-1], "-d 92 target.object")
+        self.assertEqual((d["chosen"], d["current"], d["latencyMs"]), ("", self.SPEAKER, 0))
+        self.assertEqual(self.pactl_calls()[-1], "unload-module 536870999", "after the route is cleared, not before")
+
+    def test_back_to_the_default_clears_the_route_even_while_the_speaker_is_away(self):
+        # The Sonos went away and the stream fell back to the speaker by
+        # itself: its route still names the Sonos, and WirePlumber would follow
+        # it when the Sonos comes back.
+        self.pipewire(sinks=("speaker",))
+        c = self.start()
+        self.wait_ready(c)
+        c.call("audio.set", {"output": self.SONOS})
+        c.call("audio.set", {"output": ""})
+        self.assertEqual(self.meta_calls(), ["-d 92 target.object"])
+        c.call("audio.set", {"output": ""})
+        self.assertEqual(self.meta_calls(), ["-d 92 target.object"], "once")
+
+    def test_a_chosen_speaker_that_comes_back_gets_the_stream_again(self):
+        self.pipewire(sinks=("speaker",))
+        c = self.start()
+        self.wait_ready(c)
+        d = c.call("audio.set", {"output": self.SONOS})["data"]
+        self.assertEqual((d["found"], d["current"]), (False, self.SPEAKER), "away: the default output plays")
+        self.assertEqual(self.meta_calls(), [])
+        self.pipewire()
+        time.sleep(0.5)  # `pactl subscribe` (tail -f) is following the file by now
+        with open(self.tmp / "pactl-events", "a") as f:
+            f.write("Event 'new' on sink #1614\n")
+        ev = c.wait_event(lambda m: m.get("event") == "audio" and m["data"]["found"], timeout=10)
+        self.assertEqual(ev["data"]["current"], self.SONOS)
+        self.assertEqual(set(self.meta_calls()), {"92 target.object 1614 Spa:Id"})
+
+    def test_the_picker_looks_for_speakers_only_while_open(self):
+        self.pipewire(sinks=("speaker",))
+        c = self.start()
+        self.wait_ready(c)
+        d = c.call("audio.watch", {"open": True})["data"]
+        self.assertEqual(d["airplay"], "searching")
+        self.assertEqual(self.pactl_calls().count("load-module module-raop-discover"), 1)
+        c.call("audio.watch", {"open": False})
+        self.assertEqual(self.pactl_calls()[-1], "unload-module 536870999")
+        self.assertEqual(c.call("audio.watch", {"open": "yes"})["error"], "bad-args")
+
+    def test_discovery_the_user_runs_is_theirs(self):
+        self.pipewire(modules=((22, "libpipewire-module-raop-discover"),))
+        c = self.start()
+        self.wait_ready(c)
+        self.assertEqual(c.call("audio.watch", {"open": True})["data"]["airplay"], "on")
+        c.call("audio.watch", {"open": False})
+        self.assertFalse([l for l in self.pactl_calls() if "module" in l], "never loaded twice, never unloaded")
+
+    def test_without_pipewire_zeroconf_airplay_is_missing(self):
+        self.pipewire(sinks=("speaker",), airplay=False)
+        c = self.start()
+        self.wait_ready(c)
+        self.assertEqual(c.call("audio.watch", {"open": True})["data"]["airplay"], "missing")
+        self.assertNotIn("load-module module-raop-discover", self.pactl_calls())
+
+    def test_audio_set_refuses_what_is_not_an_output_name(self):
+        c = self.start()
+        for bad in ("a b", "x;rm -rf /", "é", 3, None, "a" * 301):
+            self.assertEqual(c.call("audio.set", {"output": bad})["error"], "bad-args", bad)
+        self.assertEqual(c.call("audio.set", {"output": "", "extra": 1})["error"], "bad-args")
+        self.assertEqual(self.pactl_calls(), [])
+
+    def test_turning_solfa_off_and_quitting_unload_the_discovery_it_loaded(self):
+        self.pipewire()
+        c = self.start()
+        self.wait_ready(c)
+        c.call("audio.set", {"output": self.SONOS})
+        c.call("engine.stop")
+        self.assertEqual(self.pactl_calls()[-1], "unload-module 536870999", "off: no speaker to keep")
+        c.call("engine.start")
+        self.assertEqual(self.pactl_calls()[-1], "load-module module-raop-discover")
+        c.call("bridge.quit")
+        self.proc.wait(15)
+        self.assertEqual(self.pactl_calls()[-1], "unload-module 536870999")
+        self.assertFalse((self.rt / "solfa" / "raop-module").exists())
+
+    def test_a_new_bridge_takes_over_the_discovery_a_crashed_one_left(self):
+        self.pipewire(modules=((536870999, "module-raop-discover"),))
+        (self.rt / "solfa").mkdir(parents=True, exist_ok=True)
+        (self.rt / "solfa" / "raop-module").write_text("536870999\n")
+        c = self.start()
+        self.wait_ready(c)
+        c.call("audio.watch", {"open": True})
+        c.call("audio.watch", {"open": False})
+        self.assertEqual([l for l in self.pactl_calls() if "module" in l], ["unload-module 536870999"])
+
 class PureTest(unittest.TestCase):
     """Functions of the bridge that need no process."""
 
@@ -2216,6 +2391,53 @@ class PureTest(unittest.TestCase):
         self.assertIn("special:solfa silent", lua)
         self.assertIn("focus_on_activate = false", lua)
         self.assertIn("suppress_event = [[activate activatefocus]]", lua)
+
+    # ---- audio output
+
+    SINKS = [
+        {"index": 1614, "name": "raop_sink.Sonos-F0F6C1878B22.local.192.168.1.214.7000", "description": "Salon",
+         "properties": {"object.serial": "1614", "sess.media": "raop", "sess.latency.msec": 250}},
+        {"index": 70, "name": "bluez_output.AA_BB_CC.1", "description": "WH-1000XM4", "properties": {"object.serial": "70", "device.api": "bluez5"}},
+        {"index": 61, "name": "alsa_output.pci.HiFi__Speaker__sink", "description": "Speaker", "properties": {"object.serial": "61"}},
+        {"index": 1, "name": "auto_null", "description": "Dummy Output", "properties": {}},
+        {"index": 60, "name": "alsa_output.pci.HiFi__HDMI1__sink", "description": "HDMI 1", "properties": {"object.serial": "60"}},
+    ]
+
+    def test_an_airplay_speaker_is_matched_without_its_address(self):
+        k = self.b.output_key
+        self.assertEqual(k("raop_sink.Sonos-F0F6C1878B22.local.192.168.1.214.7000"), "raop_sink.Sonos-F0F6C1878B22.local")
+        self.assertEqual(k("raop_sink.Sonos-F0F6C1878B22.local.fe80::1.7000"), "raop_sink.Sonos-F0F6C1878B22.local")
+        self.assertEqual(k("alsa_output.pci.HiFi__Speaker__sink"), "alsa_output.pci.HiFi__Speaker__sink")
+        self.assertEqual(k(""), "")
+
+    def test_outputs_are_listed_computer_then_bluetooth_then_airplay(self):
+        outs = self.b.audio_outputs(self.SINKS)
+        self.assertEqual([(o["label"], o["kind"]) for o in outs],
+                         [("HDMI 1", "local"), ("Speaker", "local"), ("WH-1000XM4", "bluetooth"), ("Salon", "airplay")])
+        # Only AirPlay adds a delay the engine is not told about: RAOP's own plus PipeWire's buffer.
+        self.assertEqual([o["latencyMs"] for o in outs], [0, 0, 0, 1750])
+        self.assertEqual(self.b.audio_outputs("nonsense"), [])
+
+    def test_engine_streams_are_told_apart_by_their_audio_id(self):
+        inputs = [{"sink": 61, "properties": {"application.name": "Chromium", "object.id": "77"}},
+                  {"sink": 61, "properties": {"application.id": "io.github.sirallap.solfa", "object.id": "92"}},
+                  {"sink": 61, "properties": {"application.id": "io.github.sirallap.solfa"}}]
+        self.assertEqual(self.b.engine_streams(inputs), [(92, 61)])
+
+    def test_route_plan(self):
+        outs = self.b.audio_outputs(self.SINKS)
+        plan = self.b.route_plan
+        sonos = "raop_sink.Sonos-F0F6C1878B22.local"
+        speaker = "alsa_output.pci.HiFi__Speaker__sink"
+        self.assertEqual(plan([(92, 61)], outs, sonos, speaker), [("set", 92, 1614, 1614)])
+        self.assertEqual(plan([(92, 1614)], outs, sonos, speaker), [], "already there")
+        self.assertEqual(plan([(92, 61)], outs[:-1], sonos, speaker), [], "away: left on the default output")
+        self.assertEqual(plan([(92, 1614)], outs, "", speaker), [("clear", 92, 61)], "back to following the default")
+        self.assertEqual(plan([(92, 61)], outs, "", speaker), [], "already on the default")
+        cur = self.b.current_output
+        self.assertEqual(cur([], outs, sonos, speaker)["name"], self.SINKS[0]["name"], "no stream yet: where the next one goes")
+        self.assertEqual(cur([], outs[:-1], sonos, speaker)["name"], speaker)
+        self.assertEqual(cur([(92, 70)], outs, sonos, speaker)["label"], "WH-1000XM4", "a stream says where it plays")
 
 
 class ImportPureTest(unittest.TestCase):

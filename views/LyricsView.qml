@@ -22,7 +22,9 @@ Item {
   property bool busy: false
   property string error: ""
   readonly property bool timed: !!lyrics && lyrics.kind === "timed"
-  readonly property int line: timed && svc ? Model.lyricIndex(lyrics.lines, svc.position * 1000 + 300) : -1
+  // The line being heard: an output that plays late (an AirPlay speaker,
+  // ~2 s) holds the lines back by as much.
+  readonly property int line: timed && svc ? Model.lyricIndex(lyrics.lines, svc.position * 1000 + 300 - (svc.outputLatencyMs || 0)) : -1
   readonly property var hints: [["j k", "scroll"], [", .", "seek"]]
   property int cursor: -1
   readonly property var current: null

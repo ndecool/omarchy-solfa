@@ -94,6 +94,7 @@ run undo-remove python3 tests/test_undo_remove.py
 run short-screen python3 tests/test_short_screen.py
 run lyrics-wrap python3 tests/test_lyrics_wrap.py
 run artist-pick python3 tests/test_artist_pick.py
+run output-pick python3 tests/test_output_pick.py
 run widget-move python3 tests/test_widget_move.py
 run signin-bridge-down python3 tests/test_signin_bridge_down.py
 if command -v omarchy >/dev/null 2>&1; then run manifest omarchy plugin validate .; fi

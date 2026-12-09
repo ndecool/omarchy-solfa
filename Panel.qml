@@ -188,7 +188,7 @@ Panel {
 
   onOpenedChanged: {
     if (svc) svc.panelOpen = opened
-    if (!opened) { allKeys = false; settingsOpen = false; saveItem = null; closeArtistPicker(); return }
+    if (!opened) { allKeys = false; settingsOpen = false; saveItem = null; closeArtistPicker(); closeOutputs(); return }
     if (svc) svc.lastError = ""  // old news from while it was closed
     if (svc && !svc.hasTrack && !svc.starting && tab === "queue") tab = "search"
     checkPlayingList()
@@ -536,6 +536,15 @@ Panel {
     var k = event.key
     // A text field has the keys: Search's, or the find field of a page.
     var inField = !!(root.view && root.view.inputFocused)
+    // The output picker has the keys while it is open.
+    if (outputPicker.shown) {
+      if (k === Qt.Key_Escape || t === "O") root.closeOutputs()
+      else if (k === Qt.Key_Down || t === "j") outputPicker.move(1)
+      else if (k === Qt.Key_Up || t === "k") outputPicker.move(-1)
+      else if (k === Qt.Key_Return || k === Qt.Key_Enter) outputPicker.act()
+      event.accepted = true
+      return
+    }
     // The artist picker has the keys while it is open.
     if (artistPicker.shown) {
       if (k === Qt.Key_Escape) root.closeArtistPicker()
@@ -623,6 +632,7 @@ Panel {
       case "-": svc.nudgeVolume(-1); break
       case "=": case "+": svc.nudgeVolume(1); break
       case "m": svc.toggleMute(); break
+      case "O": root.openOutputs(null); break
       case "f": svc.toggleLike(); break
       case "d": svc.dislike(); break
       case "r": svc.cycleRepeat(); break
@@ -679,6 +689,30 @@ Panel {
   function openAlbum(row) {
     var it = row && row.item && row.item.videoId ? row.item : (svc.hasTrack ? svc.player : null)
     if (it && it.album && it.album.id) openPage({ browseId: it.album.id, title: it.album.name })
+  }
+
+  // O / the output chip: where the sound goes. `anchor` is the chip (the menu
+  // opens by it; from the key: in the middle). AirPlay speakers are looked
+  // for while it is open.
+  function openOutputs(anchor) {
+    if (!svc || keys.blocked) return
+    root.closeArtistPicker()
+    var r = anchor ? anchor.mapToItem(outputPicker, 0, 0) : null
+    outputPicker.hasAnchor = !!r
+    if (r) outputPicker.anchor = Qt.rect(r.x, r.y, anchor.width, anchor.height)
+    outputPicker.open = true
+    svc.watchOutputs(true)
+  }
+  function closeOutputs() {
+    if (!outputPicker.open) return
+    outputPicker.open = false
+    if (svc) svc.watchOutputs(false)
+  }
+  function pickOutput(row) {
+    root.closeOutputs()
+    if (!svc || !row) return
+    svc.chooseOutput(row.name)
+    root.say(row.name === "" ? "Playing on the system default output" : "Playing on " + row.label)
   }
 
 
@@ -929,6 +963,7 @@ Panel {
         onShareRequested: root.copyLink()
         onArtistRequested: function (a, anchor) { root.openArtist(null, anchor, a) }
         onRemoveRequested: root.removePlaying()
+        onOutputRequested: function (anchor) { root.openOutputs(anchor) }
       }
 
       // Solfa's name and the power button, top right: far from play.
@@ -1220,6 +1255,17 @@ Panel {
           family: root.family
           onPicked: function (a) { root.closeArtistPicker(); root.openArtistLink(a) }
           onDismissed: root.closeArtistPicker()
+        }
+
+        Views.OutputPicker {
+          id: outputPicker
+          objectName: "outputPicker"
+          anchors.fill: parent
+          z: 5
+          svc: root.svc
+          family: root.family
+          onPicked: function (row) { root.pickOutput(row) }
+          onDismissed: root.closeOutputs()
         }
 
         // Every key, on "?": a calm sheet over the lower panel (views/KeysSheet.qml).

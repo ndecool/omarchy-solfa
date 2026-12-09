@@ -17,6 +17,8 @@ and never takes focus. Sign-in happens once, in a plain Google window.
   `/usr/bin/brave`, `/usr/bin/brave-browser`, `/usr/bin/vivaldi-stable`,
   `/usr/bin/microsoft-edge-stable`, or one under the matching `/opt/...`
   install), `/usr/bin/python3`, Hyprland and a `systemd --user` session.
+- To play on another output (optional): PipeWire with `pactl` and
+  `pw-metadata` (Omarchy has both); for AirPlay speakers, `pipewire-zeroconf`.
 
 ## Install
 
@@ -57,7 +59,7 @@ Super+Alt+M panel · Super+Alt+P play/pause · Super+Alt+N next · Super+Alt+B p
 Media keys work through Chromium's own MPRIS player.
 
 In the panel: `space` play/pause, `n`/`p` next/previous, `,`/`.` seek 10 s,
-`-`/`=` volume, `m` mute, `f` like, `d` dislike, `r` repeat, `s` shuffle,
+`-`/`=` volume, `m` mute, `O` play on another output, `f` like, `d` dislike, `r` repeat, `s` shuffle,
 `1`–`5` or `←`/`→` tabs, `/` search, `↵` play or open, `e` play next,
 `a` add to queue, `R` radio, `S` save to a playlist (signed in; `↵` again adds a duplicate anyway), `F` find a song in the playlist or album you are looking at (it loads the whole list, then filters as you type; `esc` clears it, then closes it), `c` copy the playing song's link (no account needed), `g` artist, `o` album, `x` (or `Delete`) remove a song from the queue or from one of your own playlists (not Liked songs), `u` undo that removal from a playlist while its notice shows, `J`/`K`
 move in the queue, `[`/`]` filter or section, `w` show the YouTube window,
@@ -76,6 +78,29 @@ built-in ad blocker can skip most adverts before they play: turn on "With
 Brave, let its ad blocker fetch its filter lists" so Brave may download them.
 It is off by default, as it means more background traffic and memory, which a
 Premium account gains nothing from. Switching browsers may ask you to sign in again.
+
+## Play on another speaker
+
+`O` in the panel, or the speaker chip under the volume, opens **Play on**: the
+system's default output, every PipeWire output (speakers, headphones, HDMI,
+Bluetooth) and AirPlay speakers, such as a Sonos or a HomePod. `↑`/`↓` move,
+`↵` picks, `esc` closes. Only Solfa moves: the rest of the system, your own
+browser included, keeps its output. The chip names the output while it is not
+the default one, and Solfa remembers the choice (the `audioOutput` setting):
+the sound goes back there whenever the speaker is on the network again, and to
+the default output meanwhile.
+
+AirPlay speakers need PipeWire's Zeroconf support:
+
+```bash
+omarchy pkg add pipewire-zeroconf
+```
+
+Solfa then looks for speakers (PipeWire's `module-raop-discover`, loaded and
+unloaded by Solfa) only while the menu is open or an AirPlay speaker is chosen
+and Solfa is on; discovery you run yourself is left alone. An AirPlay speaker
+plays about 2 s behind the computer: the synced lyrics wait for it, the time
+and the progress do not. Solfa never changes the speaker's own volume.
 
 ## Close Solfa
 

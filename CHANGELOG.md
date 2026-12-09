@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Play on another output: `O` in the panel, or the speaker chip under the volume, lists where the sound can go — the system's default output, every PipeWire output (speakers, headphones, HDMI, Bluetooth) and AirPlay speakers such as a Sonos or a HomePod. The chip names the output while it is not the default one. Solfa remembers the choice and sends the sound back there whenever the speaker comes back on the network. Only Solfa moves: the rest of the system, your own browser included, keeps its output.
+- AirPlay speakers need PipeWire's Zeroconf support (`omarchy pkg add pipewire-zeroconf`); the menu says so when it is missing. Solfa looks for speakers only while the menu is open or an AirPlay speaker is chosen.
+- Synced lyrics wait for the speaker: an AirPlay speaker plays about 2 s behind, and the lines follow what you hear.
+
 ## 1.2.0
 
 A new look, many more things to do from the panel, and a friendlier Off state. Thank you to everyone who sent code: @shinodanpen, @ndecool, @RobLW, @theflysurfer and @mxKeaton.

@@ -57,6 +57,8 @@ Column {
   property var removal: null
   property bool queueRemovable: false
   signal removeRequested()
+  // The output chip was pressed; `anchor` is the chip (the picker opens by it).
+  signal outputRequested(var anchor)
 
   Row {
     id: coverRow
@@ -313,6 +315,58 @@ Column {
         color: Util.alpha(root.fg, 0.6)
         font.family: root.family
         font.pixelSize: Style.font.caption
+      }
+      // Where the sound goes, between the times: a quiet speaker at rest, the
+      // output's name in the accent colour when it is not the system's
+      // default one (an AirPlay speaker, headphones). A click opens the
+      // picker. Not counted in the row's height, so nothing moves; an
+      // advert's badge takes the place.
+      Rectangle {
+        id: outputChip
+        objectName: "outputChip"
+        readonly property string label: root.svc && root.svc.otherOutput ? root.svc.otherOutput.label : ""
+        anchors.centerIn: parent
+        visible: !!(root.svc && root.svc.audio && root.svc.audio.available && !root.svc.isAd)
+        width: outputRow.implicitWidth + Style.space(label !== "" ? 18 : 12)
+        height: posText.implicitHeight + Style.space(8)
+        radius: height / 2
+        color: label !== "" ? Calm.a(Calm.accent, outputMouse.containsMouse ? 0.28 : 0.18) : outputMouse.containsMouse ? Calm.a(Calm.fg, 0.1) : "transparent"
+        border.width: label !== "" ? 1 : 0
+        border.color: Calm.a(Calm.accent, 0.5)
+        Row {
+          id: outputRow
+          anchors.centerIn: parent
+          spacing: Style.space(5)
+          VIcon {
+            anchors.verticalCenter: parent.verticalCenter
+            name: root.svc && root.svc.otherOutput && root.svc.otherOutput.kind === "airplay" ? "airplay" : "speaker"
+            size: Style.space(15)
+            stroke: 1.8
+            color: outputChip.label !== "" ? Calm.accent : Util.alpha(root.fg, outputMouse.containsMouse ? 0.9 : 0.6)
+          }
+          Text {
+            visible: outputChip.label !== ""
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(implicitWidth, Style.space(150))
+            elide: Text.ElideRight
+            text: outputChip.label
+            textFormat: Text.PlainText
+            color: Calm.accent
+            font.family: root.family
+            font.pixelSize: Style.font.caption
+            font.weight: Font.DemiBold
+          }
+        }
+        // A hit box of at least 32 px, past the small pill.
+        MouseArea {
+          id: outputMouse
+          anchors.centerIn: parent
+          width: Math.max(parent.width, Style.space(32))
+          height: Math.max(parent.height, Style.space(32))
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.outputRequested(outputChip)
+        }
       }
       // What is playing is an advert, not the song: said in the middle, in
       // the warning colour, with the time it has left.

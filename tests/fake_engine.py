@@ -524,6 +524,9 @@ async def main():
     # the profile directory it was given.
     (PROFILE / "Local State").touch()
     (PROFILE / args.get("--profile-directory", "Default")).mkdir(exist_ok=True)
+    # The audio identity it was started under (PULSE_PROP_OVERRIDE), per kind of window.
+    (PROFILE / ("fake-engine-audio" if "--remote-debugging-pipe" in args else "fake-signin-audio")).write_text(
+        os.environ.get("PULSE_PROP_OVERRIDE", ""))
     if "--remote-debugging-pipe" not in args:
         await signin_window()
     take_lock()

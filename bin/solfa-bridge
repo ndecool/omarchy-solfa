@@ -52,6 +52,8 @@ def env_number(name, default, low, high):
 
 PROGRAMS = {
     "hyprctl": "/usr/bin/hyprctl",
+    "pactl": "/usr/bin/pactl",
+    "pw-metadata": "/usr/bin/pw-metadata",
 }
 
 
@@ -700,7 +702,7 @@ PAGE_OPS = {
 USER_PLAYBACK_OPS = {"play", "radio", "transport", "seek", "queue.jump", "queue.removePlaying"}
 
 BRIDGE_OPS = {"hello", "consent.answer", "engine.start", "engine.stop", "engine.restart", "window.show", "window.hide", "signin.begin", "art", "rules",
-              "engine.version", "cache.clear", "profile.erase", "signout", "start.set", "bridge.quit", "ui.attach"}
+              "engine.version", "cache.clear", "profile.erase", "signout", "start.set", "bridge.quit", "ui.attach", "audio.set", "audio.watch"}
 
 LOGOUT_URL = "https://accounts.google.com/Logout?continue=https://music.youtube.com/"
 
@@ -899,6 +901,363 @@ class Hypr:
             finally:
                 writer.close()
             await asyncio.sleep(2)
+
+
+# --------------------------------------------------------------------------- audio output
+#
+# Where the engine's sound goes: any PipeWire output, AirPlay speakers (a
+# Sonos, a HomePod) included once PipeWire's RAOP discovery runs. The engine
+# starts with its own application.id (ENGINE_AUDIO_PROPS), so its streams are
+# told apart from the user's own Chromium, and WirePlumber remembers their
+# route under that id only. A route is the stream's target.object in
+# PipeWire's "default" metadata, set or cleared with pw-metadata: the same
+# thing pavucontrol and `pactl move-sink-input` set. Nothing here runs until
+# the shell first asks (audio.set, audio.watch).
+
+AUDIO_APP_ID = PLUGIN_ID
+ENGINE_AUDIO_PROPS = 'application.id="' + AUDIO_APP_ID + '" application.name="Solfa"'
+RAOP_MODULE = "module-raop-discover"
+# Shipped by pipewire-zeroconf: without it there are no AirPlay speakers.
+RAOP_MODULE_FILE = env_path("SOLFA_RAOP_MODULE_FILE", pathlib.Path("/usr/lib/pipewire-0.3/libpipewire-module-raop-discover.so"))
+# module-raop-sink's raop.latency.ms default: the speaker plays a sample this
+# long after it is sent. PipeWire does not report it back to the engine.
+RAOP_LATENCY_MS = 1500
+RAOP_SEARCH_SECONDS = 8   # "Looking for AirPlay speakers" this long after discovery starts
+# The discovery module this bridge loaded, for the next bridge to take over
+# (a crash must not leave a second copy loaded next to a new one).
+RAOP_MODULE_MARK = RUNTIME_DIR / "raop-module"
+OUTPUT_NAME = re.compile(r"[A-Za-z0-9_.:@+-]{0,300}")
+AUDIO_EVENT = re.compile(r"'(?:new|remove)' on (?:sink|sink-input) #|'change' on server")
+
+
+def output_key(name):
+    """What a chosen output is matched on. An AirPlay sink's name ends in the
+    speaker's address (raop_sink.<host>.local.<ip>.<port>), which DHCP can
+    change: the host part is kept, the address dropped."""
+    m = re.match(r"(raop_sink\..+?\.local)\.", name or "")
+    return m.group(1) if m else (name or "")
+
+
+def output_kind(sink):
+    props = sink.get("properties") or {}
+    name = str(sink.get("name") or "")
+    if name.startswith("raop_sink.") or props.get("sess.media") == "raop":
+        return "airplay"
+    if name.startswith("bluez_output.") or props.get("device.api") == "bluez5":
+        return "bluetooth"
+    return "local"
+
+
+def output_latency_ms(sink):
+    """What the output adds that the engine is not told about. Chromium
+    already allows for the latency a sink reports (a Bluetooth one, say); an
+    AirPlay sink reports none, yet the speaker plays RAOP_LATENCY_MS after a
+    sample is sent, on top of PipeWire's own buffer (sess.latency.msec)."""
+    if output_kind(sink) != "airplay":
+        return 0
+    try:
+        buffered = float((sink.get("properties") or {}).get("sess.latency.msec") or 0)
+    except (TypeError, ValueError):
+        buffered = 0.0
+    return int(RAOP_LATENCY_MS + max(0.0, buffered))
+
+
+def audio_outputs(sinks):
+    """`pactl -f json list sinks` as the picker lists them: computer outputs
+    first, then Bluetooth, then AirPlay, each by name. PipeWire's dummy
+    output is not one."""
+    order = {"local": 0, "bluetooth": 1, "airplay": 2}
+    out = []
+    for s in sinks if isinstance(sinks, list) else []:
+        if not isinstance(s, dict):
+            continue
+        name = str(s.get("name") or "")
+        if not name or name == "auto_null":
+            continue
+        props = s.get("properties") or {}
+        try:
+            index = int(s.get("index"))
+            serial = int(props.get("object.serial") or index)
+        except (TypeError, ValueError):
+            continue
+        out.append({"name": name, "key": output_key(name), "label": str(s.get("description") or name), "kind": output_kind(s),
+                    "latencyMs": output_latency_ms(s), "index": index, "serial": serial})
+    out.sort(key=lambda o: (order[o["kind"]], o["label"].lower()))
+    return out
+
+
+def engine_streams(inputs):
+    """The engine's playback streams in `pactl -f json list sink-inputs`, as
+    (PipeWire object id, index of the sink it plays on)."""
+    out = []
+    for i in inputs if isinstance(inputs, list) else []:
+        props = (i.get("properties") or {}) if isinstance(i, dict) else {}
+        if props.get("application.id") != AUDIO_APP_ID:
+            continue
+        try:
+            out.append((int(props["object.id"]), int(i.get("sink"))))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def route_plan(streams, outputs, chosen, default_name):
+    """What each engine stream needs: ("set", object id, sink serial, sink
+    index) to play on the chosen output while it is there, or ("clear",
+    object id, default sink index) to follow the default output again. A
+    stream already where it belongs is left alone; one whose chosen output
+    is away stays on the default output until the output comes back."""
+    by_index = {o["index"]: o for o in outputs}
+    target = next((o for o in outputs if chosen and o["key"] == chosen), None)
+    default = next((o["index"] for o in outputs if o["name"] == default_name), None)
+    plan = []
+    for oid, sink in streams:
+        if chosen:
+            if target and sink != target["index"]:
+                plan.append(("set", oid, target["serial"], target["index"]))
+        elif sink in by_index and by_index[sink]["name"] != default_name:
+            plan.append(("clear", oid, default))
+    return plan
+
+
+def current_output(streams, outputs, chosen, default_name):
+    """The output the engine plays on: its stream's, else where the next one
+    will go (the chosen output when it is there, else the default)."""
+    by_index = {o["index"]: o for o in outputs}
+    for _, sink in streams:
+        if sink in by_index:
+            return by_index[sink]
+    return (next((o for o in outputs if chosen and o["key"] == chosen), None)
+            or next((o for o in outputs if o["name"] == default_name), None))
+
+
+class Audio:
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self.pactl = os.environ.get("SOLFA_PACTL") or program("pactl")
+        self.pw_metadata = os.environ.get("SOLFA_PW_METADATA") or program("pw-metadata")
+        self.chosen = ""          # output_key of the chosen output; "" follows the default
+        self.picking = False      # the picker is open: AirPlay speakers are looked for
+        self.module = None        # id of the discovery module this bridge loaded
+        self.discovering = False  # discovery runs (ours, or loaded by the user)
+        self.search_since = 0.0
+        self.outputs = []
+        self.streams = []
+        self.default = ""
+        self.watcher = None
+        self.refresh_task = None
+        self.dirty = False
+        self.adopted = False
+        self.clear_all = False   # the next refresh clears every engine stream's route
+        self.last = None
+
+    @property
+    def available(self):
+        return bool(self.pactl and self.pw_metadata)
+
+    @staticmethod
+    def airplay_installed():
+        return RAOP_MODULE_FILE.exists()
+
+    async def run(self, *argv, timeout=5.0):
+        try:
+            proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                                                        stderr=asyncio.subprocess.DEVNULL, env=child_env())
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+            return out.decode("utf-8", "replace")
+        except (OSError, asyncio.TimeoutError) as e:
+            log("audio:", argv[1:3], "failed:", repr(e))
+            return ""
+
+    async def listing(self, what):
+        text = await self.run(self.pactl, "-f", "json", "list", what)
+        try:
+            data = json.loads(text) if text else []
+        except ValueError:
+            return []
+        return data if isinstance(data, list) else []
+
+    def describe(self):
+        if not self.available:
+            return {"available": False, "outputs": [], "chosen": "", "found": True, "current": "", "default": "", "latencyMs": 0, "airplay": "off"}
+        cur = current_output(self.streams, self.outputs, self.chosen, self.default)
+        if not self.airplay_installed():
+            airplay = "missing"
+        elif not self.discovering:
+            airplay = "off"
+        elif (time.monotonic() - self.search_since < RAOP_SEARCH_SECONDS
+              and not any(o["kind"] == "airplay" for o in self.outputs)):
+            airplay = "searching"
+        else:
+            airplay = "on"
+        return {"available": True,
+                "outputs": [{"name": o["name"], "key": o["key"], "label": o["label"], "kind": o["kind"]} for o in self.outputs],
+                "chosen": self.chosen, "found": not self.chosen or any(o["key"] == self.chosen for o in self.outputs),
+                "current": cur["name"] if cur else "", "default": self.default,
+                "latencyMs": cur["latencyMs"] if cur else 0, "airplay": airplay}
+
+    async def choose(self, name):
+        key = output_key(name)
+        # Back to the default output: the route goes from every engine stream,
+        # even one already on the default output (its speaker may just be
+        # away), or WirePlumber would send it back when the speaker returns.
+        self.clear_all = self.clear_all or (not key and bool(self.chosen))
+        self.chosen = key
+        await self.sync()
+        return self.describe()
+
+    async def watch_picker(self, open_):
+        self.picking = open_
+        await self.sync()
+        return self.describe()
+
+    def wants_discovery(self):
+        """While the picker is open, and while a chosen AirPlay speaker should
+        play (Solfa is on): its sink exists only while discovery runs."""
+        return self.airplay_installed() and (self.picking or (self.chosen.startswith("raop_sink.") and self.bridge.engine.want_running))
+
+    async def sync(self):
+        if not self.available:
+            return
+        if not self.adopted:
+            self.adopted = True
+            await self.adopt_module()
+        if self.watcher is None or self.watcher.done():
+            self.watcher = asyncio.get_running_loop().create_task(self.watch())
+        # Routes first, while a speaker being left still exists; a discovery
+        # that started or stopped changes the outputs: look again.
+        await self.refresh()
+        if await self.discovery(self.wants_discovery()):
+            await self.refresh()
+
+    async def loaded_modules(self):
+        return {int(m["index"]): str(m.get("name") or "") for m in await self.listing("modules")
+                if isinstance(m, dict) and str(m.get("index", "")).isdigit()}
+
+    async def adopt_module(self):
+        """The discovery module an earlier bridge loaded and left (it crashed)."""
+        try:
+            mid = int(RAOP_MODULE_MARK.read_text().strip())
+        except (OSError, ValueError):
+            return
+        if (await self.loaded_modules()).get(mid) == RAOP_MODULE:
+            self.module = mid
+            self.discovering = True
+        else:
+            self.forget_module()
+
+    def forget_module(self):
+        self.module = None
+        if not refuse_if_real_path(RAOP_MODULE_MARK, "raop module mark removal"):
+            with contextlib.suppress(OSError):
+                RAOP_MODULE_MARK.unlink()
+
+    async def discovery(self, on):
+        """Start or stop looking for AirPlay speakers; True when it did either."""
+        if on and self.module is None:
+            names = set((await self.loaded_modules()).values())
+            if RAOP_MODULE in names or "libpipewire-" + RAOP_MODULE in names:
+                self.discovering = True  # the user's own: theirs to keep, never unloaded here
+                return False
+            out = (await self.run(self.pactl, "load-module", RAOP_MODULE)).strip()
+            if not out.isdigit():
+                log("audio: AirPlay discovery did not start:", out[:120])
+                return False
+            self.module = int(out)
+            self.discovering = True
+            self.search_since = time.monotonic()
+            # The sinks come in over a few seconds; "searching" ends by itself.
+            asyncio.get_running_loop().call_later(RAOP_SEARCH_SECONDS + 0.1, self.soon)
+            if not refuse_if_real_path(RAOP_MODULE_MARK, "raop module mark"):
+                with contextlib.suppress(OSError):
+                    RAOP_MODULE_MARK.write_text(out + "\n")
+            return True
+        if not on and self.module is not None:
+            await self.run(self.pactl, "unload-module", str(self.module))
+            self.forget_module()
+            self.discovering = False
+            return True
+        if not on:
+            self.discovering = False
+        return False
+
+    async def refresh(self):
+        """Look at the outputs and the engine's streams, put each stream where
+        it belongs, and tell the shell when anything it shows changed."""
+        self.outputs = audio_outputs(await self.listing("sinks"))
+        self.streams = engine_streams(await self.listing("sink-inputs"))
+        self.default = (await self.run(self.pactl, "get-default-sink")).strip()
+        moved = {}
+        plan = route_plan(self.streams, self.outputs, self.chosen, self.default)
+        if self.clear_all and not self.chosen:
+            default = next((o["index"] for o in self.outputs if o["name"] == self.default), None)
+            planned = {step[1] for step in plan}
+            plan += [("clear", oid, default) for oid, _ in self.streams if oid not in planned]
+        self.clear_all = False
+        for step in plan:
+            if step[0] == "set":
+                await self.run(self.pw_metadata, str(step[1]), "target.object", str(step[2]), "Spa:Id")
+            else:
+                await self.run(self.pw_metadata, "-d", str(step[1]), "target.object")
+            moved[step[1]] = step[-1]
+        # PipeWire moves them a moment later: shown where they are going.
+        self.streams = [(oid, moved.get(oid, sink)) for oid, sink in self.streams]
+        state = self.describe()
+        if state != self.last:
+            self.last = state
+            self.bridge.broadcast("audio", state)
+
+    def soon(self):
+        """Refresh once a burst of PipeWire events is over."""
+        self.dirty = True
+        if self.refresh_task is None or self.refresh_task.done():
+            self.refresh_task = asyncio.get_running_loop().create_task(self.refresh_later())
+
+    async def refresh_later(self):
+        while self.dirty:
+            self.dirty = False
+            await asyncio.sleep(0.3)
+            await self.refresh()
+
+    async def watch(self):
+        """`pactl subscribe`: an output or an engine stream came or went, or
+        the default output changed. Subscribed again if the sound server
+        restarts."""
+        while True:
+            try:
+                proc = await asyncio.create_subprocess_exec(self.pactl, "subscribe", stdin=asyncio.subprocess.DEVNULL,
+                                                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                                                            env=child_env())
+            except OSError as e:
+                log("audio: pactl subscribe failed:", repr(e))
+                return
+            try:
+                while True:
+                    line = await proc.stdout.readline()
+                    if not line:
+                        break
+                    if AUDIO_EVENT.search(line.decode("utf-8", "replace")):
+                        self.soon()
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+            await asyncio.sleep(2)
+            self.soon()
+
+    async def engine_changed(self):
+        """Solfa was turned on or off: a chosen AirPlay speaker's discovery
+        follows it. Nothing before the shell first asked."""
+        if self.adopted:
+            await self.sync()
+
+    async def close(self):
+        """Solfa is quitting: stop watching, and unload the discovery it loaded."""
+        if self.watcher:
+            self.watcher.cancel()
+        if self.module is not None:
+            await self.run(self.pactl, "unload-module", str(self.module))
+            self.forget_module()
 
 
 # --------------------------------------------------------------------------- engine
@@ -1379,7 +1738,10 @@ class Engine:
             ]
             to_fd, from_fd = cmd_w, evt_r
         try:
-            pid = os.posix_spawn(argv[0], argv, child_env(), file_actions=file_actions)
+            # The engine (the one with a pipe) plays under its own audio id;
+            # the sign-in window plays nothing.
+            env = child_env({"PULSE_PROP_OVERRIDE": ENGINE_AUDIO_PROPS} if want_pipe else None)
+            pid = os.posix_spawn(argv[0], argv, env, file_actions=file_actions)
         except Exception:
             for fd in pipe_fds:
                 with contextlib.suppress(OSError):
@@ -1799,6 +2161,7 @@ class Bridge:
         self.clients = set()
         self.hypr = Hypr(self)
         self.engine = Engine(self)
+        self.audio = Audio(self)
         self.wake = asyncio.Event()
         self.signing_in = False
         self.signin_starting = False
@@ -1962,6 +2325,7 @@ class Bridge:
             self.engine.want_running = True
             self.engine.restarts = []  # the user asked: a fresh start, not the tail of a crash loop
             self.kick()
+            await self.audio.engine_changed()
             return {"status": self.engine.status}
         if op == "engine.stop":
             only(args)
@@ -1972,6 +2336,7 @@ class Bridge:
             self.engine.restore = None
             self.engine.player = {}
             self.broadcast("player", {})
+            await self.audio.engine_changed()
             return {"status": self.engine.status}
         if op == "engine.restart":
             only(args)
@@ -2034,6 +2399,15 @@ class Bridge:
         if op == "start.set":
             self.start_state = check_start(args)
             return dict(self.start_state)
+        if op == "audio.set":
+            only(args, "output")
+            name = args.get("output")
+            if not isinstance(name, str) or not OUTPUT_NAME.fullmatch(name):
+                raise BadArgs("output")
+            return await self.audio.choose(name)
+        if op == "audio.watch":
+            only(args, "open")
+            return await self.audio.watch_picker(a_bool(args.get("open"), "open"))
         if op == "signout":
             only(args)
             return await self.signout()
@@ -2782,6 +3156,7 @@ class Bridge:
             await self.engine.stop()
             if wipe:
                 wipe_solfa_data()
+        await self.audio.close()
         if not refuse_if_real_path(SOCKET_PATH, "socket removal"):
             with contextlib.suppress(FileNotFoundError):
                 SOCKET_PATH.unlink()

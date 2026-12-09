@@ -324,6 +324,20 @@ test("SETTINGS_DEFAULTS matches manifest.json's barWidget.defaults exactly", () 
   }
 })
 
+test("output picker: the system default first, then every output, the chosen one marked", () => {
+  const speaker = { name: "alsa.speaker", key: "alsa.speaker", label: "Speaker", kind: "local" }
+  const salon = { name: "raop_sink.Sonos.local.10.0.0.9.7000", key: "raop_sink.Sonos.local", label: "Salon", kind: "airplay" }
+  const audio = { available: true, outputs: [speaker, salon], chosen: "", default: "alsa.speaker", found: true, airplay: "on" }
+  deep(M.outputRows(audio).map((r) => [r.label, r.detail, r.chosen]), [["System default", "Speaker", true], ["Speaker", "", false], ["Salon", "AirPlay", false]])
+  deep(M.outputRows(Object.assign({}, audio, { chosen: "raop_sink.Sonos.local" })).map((r) => r.chosen), [false, false, true])
+  deep(M.outputRows(undefined).map((r) => r.name), [""])
+  assert.equal(M.outputNote(audio), "")
+  assert.equal(M.outputNote(Object.assign({}, audio, { airplay: "searching" })), "Looking for AirPlay speakers…")
+  assert.match(M.outputNote(Object.assign({}, audio, { airplay: "missing" })), /pipewire-zeroconf/)
+  assert.match(M.outputNote(Object.assign({}, audio, { chosen: "raop_sink.Sonos.local", found: false, airplay: "searching" })), /not on the network/)
+  assert.equal(M.outputNote({ available: false }), "No PipeWire sound server found")
+})
+
 test("equalizer presets: 10 bands, custom keeps what was there", () => {
   for (const name of ["flat", "bass", "treble", "vocal", "loudness"]) {
     assert.equal(M.eqBandsFor(name, null).length, 10, name)
