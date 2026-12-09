@@ -316,33 +316,34 @@ Column {
         font.family: root.family
         font.pixelSize: Style.font.caption
       }
-      // Where the sound goes, between the times: a quiet speaker at rest, the
-      // output's name in the accent colour when it is not the system's
-      // default one (an AirPlay speaker, headphones). A click opens the
-      // picker. Not counted in the row's height, so nothing moves; an
-      // advert's badge takes the place.
+      // Where the sound goes, between the times: the AirPlay / cast mark in a
+      // small pill at rest, with the output's name in the accent colour when
+      // it is not the system's default one (an AirPlay speaker, headphones).
+      // A click opens the picker. Not counted in the row's height, so nothing
+      // moves; an advert's badge takes the place.
       Rectangle {
         id: outputChip
         objectName: "outputChip"
         readonly property string label: root.svc && root.svc.otherOutput ? root.svc.otherOutput.label : ""
         anchors.centerIn: parent
         visible: !!(root.svc && root.svc.audio && root.svc.audio.available && !root.svc.isAd)
-        width: outputRow.implicitWidth + Style.space(label !== "" ? 18 : 12)
+        width: outputRow.implicitWidth + Style.space(label !== "" ? 18 : 14)
         height: posText.implicitHeight + Style.space(8)
         radius: height / 2
-        color: label !== "" ? Calm.a(Calm.accent, outputMouse.containsMouse ? 0.28 : 0.18) : outputMouse.containsMouse ? Calm.a(Calm.fg, 0.1) : "transparent"
-        border.width: label !== "" ? 1 : 0
-        border.color: Calm.a(Calm.accent, 0.5)
+        color: label !== "" ? Calm.a(Calm.accent, outputMouse.containsMouse ? 0.28 : 0.18) : outputMouse.containsMouse ? Calm.a(Calm.fg, 0.12) : Calm.wash
+        border.width: 1
+        border.color: label !== "" ? Calm.a(Calm.accent, 0.5) : Calm.hair
         Row {
           id: outputRow
           anchors.centerIn: parent
           spacing: Style.space(5)
           VIcon {
+            objectName: "outputMark"
             anchors.verticalCenter: parent.verticalCenter
-            name: root.svc && root.svc.otherOutput && root.svc.otherOutput.kind === "airplay" ? "airplay" : "speaker"
-            size: Style.space(15)
+            name: "airplay"
+            size: Style.space(17)
             stroke: 1.8
-            color: outputChip.label !== "" ? Calm.accent : Util.alpha(root.fg, outputMouse.containsMouse ? 0.9 : 0.6)
+            color: outputChip.label !== "" ? Calm.accent : Util.alpha(root.fg, outputMouse.containsMouse ? 1 : 0.8)
           }
           Text {
             visible: outputChip.label !== ""

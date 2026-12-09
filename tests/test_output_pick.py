@@ -68,7 +68,8 @@ class OutputPick(unittest.TestCase):
         self.assertIsNotNone(self.state, "the scene did not render:\n" + self.found["log"])
 
     def test_o_opens_on_the_chosen_output_and_looks_for_speakers(self):
-        self.assertEqual(self.state["chipAtRest"], {"visible": True, "text": ""}, "on the default output the chip is just the icon")
+        self.assertEqual(self.state["chipAtRest"], {"visible": True, "text": "", "mark": "airplay"},
+                         "on the default output the pill is the AirPlay / cast mark alone")
         o = self.state["open"]
         self.assertTrue(o["shown"])
         self.assertEqual(o["labels"], ["System default", "Speaker", "WH-1000XM4"])

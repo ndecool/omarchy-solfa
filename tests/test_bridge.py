@@ -1697,6 +1697,29 @@ class BridgeTest(unittest.TestCase):
         c.call("audio.set", {"output": ""})
         self.assertEqual(self.meta_calls(), ["-d 92 target.object"], "once")
 
+    def test_a_chosen_speaker_that_stays_away_gets_discovery_started_again(self):
+        # PipeWire dropped the Sonos's sink (its session failed) and keeps
+        # discovery running without it: Solfa starts discovery again.
+        self.pipewire(sinks=("speaker",))
+        c = self.start(SOLFA_RAOP_RESCAN_SECONDS="0.5")
+        self.wait_ready(c)
+        c.call("audio.set", {"output": self.SONOS})
+        end = time.time() + 10
+        while time.time() < end and self.pactl_calls().count("load-module module-raop-discover") < 2:
+            time.sleep(0.2)
+        calls = [l for l in self.pactl_calls() if "module" in l]
+        self.assertEqual(calls[:3], ["load-module module-raop-discover", "unload-module 536870999", "load-module module-raop-discover"])
+
+    def test_opening_the_picker_while_the_speaker_is_away_looks_again_at_once(self):
+        self.pipewire(sinks=("speaker",))
+        c = self.start()
+        self.wait_ready(c)
+        c.call("audio.set", {"output": self.SONOS})
+        c.call("audio.watch", {"open": True})
+        c.call("audio.watch", {"open": True})  # already open: nothing more
+        self.assertEqual([l for l in self.pactl_calls() if "module" in l],
+                         ["load-module module-raop-discover", "unload-module 536870999", "load-module module-raop-discover"])
+
     def test_a_chosen_speaker_that_comes_back_gets_the_stream_again(self):
         self.pipewire(sinks=("speaker",))
         c = self.start()

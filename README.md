@@ -102,6 +102,11 @@ and Solfa is on; discovery you run yourself is left alone. An AirPlay speaker
 plays about 2 s behind the computer: the synced lyrics wait for it, the time
 and the progress do not. Solfa never changes the speaker's own volume.
 
+The speaker talks back to the computer over UDP (PipeWire's RAOP timing and
+control ports, 6001-6002): with a firewall such as `ufw`, it plays nothing
+until those are open to the local network, for example
+`sudo ufw allow from 192.168.1.0/24 to any port 6001:6002 proto udp`.
+
 ## Close Solfa
 
 Solfa's engine (the hidden Chromium that plays the music) keeps running

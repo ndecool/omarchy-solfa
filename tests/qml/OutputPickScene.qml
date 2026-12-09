@@ -165,7 +165,7 @@ ShellRoot {
           win.seq([
             // O: the menu, on "System default" (nothing chosen yet), looking for AirPlay speakers.
             function (done) {
-              st.chipAtRest = { visible: chip.visible, text: win.chipText(chip) }
+              st.chipAtRest = { visible: chip.visible, text: win.chipText(chip), mark: win.find(stage, "outputMark").name }
               win.key(0, "O")
               st.open = { shown: picker.shown, labels: win.labels(picker), cursor: picker.cursor, watched: fakeSvc.watched.slice(),
                           note: win.find(stage, "outputPickerNote").text, detail: picker.rows[0].detail }
