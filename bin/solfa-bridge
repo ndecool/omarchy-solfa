@@ -14,6 +14,7 @@ Standard library only. One asyncio loop; no threads, no locks.
 
 import asyncio
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -54,6 +55,7 @@ PROGRAMS = {
     "hyprctl": "/usr/bin/hyprctl",
     "pactl": "/usr/bin/pactl",
     "pw-metadata": "/usr/bin/pw-metadata",
+    "pipewire": "/usr/bin/pipewire",
 }
 
 
@@ -928,9 +930,35 @@ RAOP_SEARCH_SECONDS = 8   # "Looking for AirPlay speakers" this long after disco
 # runs: a chosen speaker that stays away gets discovery started again this
 # often, and opening the picker with no speaker listed does it at once.
 RAOP_RESCAN_SECONDS = env_number("SOLFA_RAOP_RESCAN_SECONDS", 30, 0.2, 3600)
-# The discovery module this bridge loaded, for the next bridge to take over
-# (a crash must not leave a second copy loaded next to a new one).
-RAOP_MODULE_MARK = RUNTIME_DIR / "raop-module"
+# Discovery runs in a small PipeWire client of its own (`pipewire -c` this
+# file), the bridge's child: it ends with the bridge, and its speakers get
+# node.group = pipewire.dummy. An AirPlay sink has no clock: in a group of
+# its own it follows whichever device runs, and every sound the computer
+# plays meanwhile (a notification) hands it to the sound card and back, a
+# jump in its RTP timestamps the speaker hears as a dropout. Grouped with
+# PipeWire's Dummy-Driver it keeps one clock. (`pactl load-module` passes
+# no stream properties.)
+RAOP_CONF_PATH = RUNTIME_DIR / "raop-discover.conf"
+RAOP_CONF = """\
+context.properties = { core.daemon = false log.level = 1 }
+context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert support.* = support/libspa-support }
+context.modules = [
+  { name = libpipewire-module-rt args = { nice.level = -11 } flags = [ ifexists nofail ] }
+  { name = libpipewire-module-protocol-native }
+  { name = libpipewire-module-client-node }
+  { name = libpipewire-module-adapter }
+  { name = libpipewire-module-raop-discover
+    args = { stream.rules = [ { matches = [ { raop.ip = "~.*" } ]
+                                actions = { create-stream = { stream.props = { node.group = "pipewire.dummy" } } } } ] } }
+]
+"""
+
+
+def die_with_parent():
+    """In a child, before exec: SIGTERM when the bridge dies (PR_SET_PDEATHSIG)."""
+    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)
+
+
 OUTPUT_NAME = re.compile(r"[A-Za-z0-9_.:@+-]{0,300}")
 AUDIO_EVENT = re.compile(r"'(?:new|remove)' on (?:sink|sink-input) #|'change' on server")
 
@@ -1041,10 +1069,11 @@ class Audio:
         self.bridge = bridge
         self.pactl = os.environ.get("SOLFA_PACTL") or program("pactl")
         self.pw_metadata = os.environ.get("SOLFA_PW_METADATA") or program("pw-metadata")
+        self.pipewire = os.environ.get("SOLFA_PIPEWIRE") or program("pipewire")
         self.chosen = ""          # output_key of the chosen output; "" follows the default
         self.picking = False      # the picker is open: AirPlay speakers are looked for
-        self.module = None        # id of the discovery module this bridge loaded
-        self.discovering = False  # discovery runs (ours, or loaded by the user)
+        self.finder = None        # the discovery process this bridge runs (RAOP_CONF)
+        self.discovering = False  # discovery runs (ours, or the user's own)
         self.search_since = 0.0
         self.outputs = []
         self.streams = []
@@ -1052,8 +1081,8 @@ class Audio:
         self.watcher = None
         self.refresh_task = None
         self.dirty = False
-        self.adopted = False
-        self.clear_all = False   # the next refresh clears every engine stream's route
+        self.engaged = False      # the shell asked once: from then on PipeWire is watched
+        self.clear_all = False    # the next refresh clears every engine stream's route
         self.rescan_handle = None
         self.last = None
 
@@ -1061,9 +1090,12 @@ class Audio:
     def available(self):
         return bool(self.pactl and self.pw_metadata)
 
-    @staticmethod
-    def airplay_installed():
-        return RAOP_MODULE_FILE.exists()
+    def airplay_installed(self):
+        return bool(self.pipewire) and RAOP_MODULE_FILE.exists()
+
+    @property
+    def finding(self):
+        return self.finder is not None and self.finder.returncode is None
 
     async def run(self, *argv, timeout=5.0):
         try:
@@ -1115,7 +1147,7 @@ class Audio:
     async def watch_picker(self, open_):
         # Discovery that already ran and still shows no speaker (or not the
         # chosen one) is started again when the picker opens.
-        stale = open_ and not self.picking and self.module is not None
+        stale = open_ and not self.picking and self.finding
         self.picking = open_
         await self.sync()
         if stale and self.speaker_missing():
@@ -1133,12 +1165,10 @@ class Audio:
         if self.rescan_handle:
             self.rescan_handle.cancel()
             self.rescan_handle = None
-        if self.module is None:
+        if not self.finding:
             return
         log("audio: no AirPlay speaker in sight; looking again")
-        await self.run(self.pactl, "unload-module", str(self.module))
-        self.forget_module()
-        self.discovering = False
+        await self.stop_finder()
         if await self.discovery(self.wants_discovery()):
             await self.refresh()
 
@@ -1150,9 +1180,7 @@ class Audio:
     async def sync(self):
         if not self.available:
             return
-        if not self.adopted:
-            self.adopted = True
-            await self.adopt_module()
+        self.engaged = True
         if self.watcher is None or self.watcher.done():
             self.watcher = asyncio.get_running_loop().create_task(self.watch())
         # Routes first, while a speaker being left still exists; a discovery
@@ -1161,52 +1189,52 @@ class Audio:
         if await self.discovery(self.wants_discovery()):
             await self.refresh()
 
-    async def loaded_modules(self):
-        return {int(m["index"]): str(m.get("name") or "") for m in await self.listing("modules")
-                if isinstance(m, dict) and str(m.get("index", "")).isdigit()}
-
-    async def adopt_module(self):
-        """The discovery module an earlier bridge loaded and left (it crashed)."""
+    async def start_finder(self):
+        if refuse_if_real_path(RAOP_CONF_PATH, "raop discovery config"):
+            return False
         try:
-            mid = int(RAOP_MODULE_MARK.read_text().strip())
-        except (OSError, ValueError):
-            return
-        if (await self.loaded_modules()).get(mid) == RAOP_MODULE:
-            self.module = mid
-            self.discovering = True
-        else:
-            self.forget_module()
+            fd = os.open(RAOP_CONF_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(RAOP_CONF)
+            self.finder = await asyncio.create_subprocess_exec(
+                self.pipewire, "-c", str(RAOP_CONF_PATH), stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=child_env(),
+                preexec_fn=die_with_parent)
+        except OSError as e:
+            log("audio: AirPlay discovery did not start:", repr(e))
+            return False
+        return True
 
-    def forget_module(self):
-        self.module = None
-        if not refuse_if_real_path(RAOP_MODULE_MARK, "raop module mark removal"):
-            with contextlib.suppress(OSError):
-                RAOP_MODULE_MARK.unlink()
+    async def stop_finder(self):
+        proc, self.finder = self.finder, None
+        self.discovering = False
+        if proc is None or proc.returncode is not None:
+            return
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), 3)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
 
     async def discovery(self, on):
         """Start or stop looking for AirPlay speakers; True when it did either."""
-        if on and self.module is None:
-            names = set((await self.loaded_modules()).values())
+        if on and not self.finding:
+            names = {str(m.get("name") or "") for m in await self.listing("modules") if isinstance(m, dict)}
             if RAOP_MODULE in names or "libpipewire-" + RAOP_MODULE in names:
-                self.discovering = True  # the user's own: theirs to keep, never unloaded here
+                self.discovering = True  # the user's own: theirs to keep, never stopped here
                 return False
-            out = (await self.run(self.pactl, "load-module", RAOP_MODULE)).strip()
-            if not out.isdigit():
-                log("audio: AirPlay discovery did not start:", out[:120])
+            if not await self.start_finder():
                 return False
-            self.module = int(out)
             self.discovering = True
             self.search_since = time.monotonic()
             # The sinks come in over a few seconds; "searching" ends by itself.
             asyncio.get_running_loop().call_later(RAOP_SEARCH_SECONDS + 0.1, self.soon)
-            if not refuse_if_real_path(RAOP_MODULE_MARK, "raop module mark"):
-                with contextlib.suppress(OSError):
-                    RAOP_MODULE_MARK.write_text(out + "\n")
             return True
-        if not on and self.module is not None:
-            await self.run(self.pactl, "unload-module", str(self.module))
-            self.forget_module()
-            self.discovering = False
+        if not on and self.finding:
+            await self.stop_finder()
             return True
         if not on:
             self.discovering = False
@@ -1238,7 +1266,7 @@ class Audio:
             self.last = state
             self.bridge.broadcast("audio", state)
         # A chosen speaker away while Solfa plays on: look again in a while.
-        away = self.module is not None and self.chosen.startswith("raop_sink.") and not state["found"]
+        away = self.finding and self.chosen.startswith("raop_sink.") and not state["found"]
         if away and self.rescan_handle is None:
             loop = asyncio.get_running_loop()
             self.rescan_handle = loop.call_later(RAOP_RESCAN_SECONDS, lambda: loop.create_task(self.rescan()))
@@ -1287,19 +1315,17 @@ class Audio:
     async def engine_changed(self):
         """Solfa was turned on or off: a chosen AirPlay speaker's discovery
         follows it. Nothing before the shell first asked."""
-        if self.adopted:
+        if self.engaged:
             await self.sync()
 
     async def close(self):
-        """Solfa is quitting: stop watching, and unload the discovery it loaded."""
+        """Solfa is quitting: stop watching, and stop the discovery it runs."""
         if self.watcher:
             self.watcher.cancel()
         if self.rescan_handle:
             self.rescan_handle.cancel()
             self.rescan_handle = None
-        if self.module is not None:
-            await self.run(self.pactl, "unload-module", str(self.module))
-            self.forget_module()
+        await self.stop_finder()
 
 
 # --------------------------------------------------------------------------- engine

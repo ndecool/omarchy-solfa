@@ -136,12 +136,20 @@ class BridgeTest(unittest.TestCase):
         fake_meta = self.tmp / "pw-metadata"
         fake_meta.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + str(self.meta_log) + "\n")
         fake_meta.chmod(0o755)
+        # The discovery process (`pipewire -c <conf>`): logs start / stop.
+        self.finder_log = self.tmp / "finder.log"
+        fake_pw = self.tmp / "pipewire"
+        fake_pw.write_text("#!/bin/sh\nlog=" + str(self.finder_log) + "\n"
+                           "trap 'echo stop >> \"$log\"; exit 0' TERM\n"
+                           "echo \"start $*\" >> \"$log\"\n"
+                           "while :; do sleep 0.05; done\n")
+        fake_pw.chmod(0o755)
         self.events = FakeHyprEvents(self.rt / "hypr.sock")
         self.env = dict(os.environ,
                         SOLFA_RUNTIME_DIR=str(self.rt / "solfa"), SOLFA_PROFILE_DIR=str(self.profile),
                         SOLFA_STATE_DIR=str(self.tmp / "state"), SOLFA_CACHE_DIR=str(self.tmp / "cache"),
                         SOLFA_BROWSER=str(FAKE), SOLFA_HYPRCTL=str(fake_ctl), SOLFA_HYPR_EVENTS=str(self.rt / "hypr.sock"),
-                        SOLFA_PACTL=str(fake_pactl), SOLFA_PW_METADATA=str(fake_meta),
+                        SOLFA_PACTL=str(fake_pactl), SOLFA_PW_METADATA=str(fake_meta), SOLFA_PIPEWIRE=str(fake_pw),
                         SOLFA_RAOP_MODULE_FILE=str(self.tmp / "libpipewire-module-raop-discover.so"),
                         SOLFA_CHECK_EVERY="2", SOLFA_SIGNIN_COOLDOWN="0")
         self.env.pop("SOLFA_NO_LAUNCH", None)
@@ -1676,13 +1684,15 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([o["label"] for o in d["outputs"]], ["Speaker", "Salon"])
         # (The fake never moves the stream: the same route may be set again.)
         self.assertEqual(set(self.meta_calls()), {"92 target.object 1614 Spa:Id"}, "the user's own Chromium (77) is left alone")
-        self.assertIn("load-module module-raop-discover", self.pactl_calls(), "the speaker exists only while discovery runs")
+        self.assertEqual(self.finder_calls(), ["start"], "the speaker exists only while discovery runs")
         # Back to the default output: the route is cleared (it follows the system again) and discovery goes.
         self.pipewire(engine_on=1614)
         d = c.call("audio.set", {"output": ""})["data"]
         self.assertEqual(self.meta_calls()[-1], "-d 92 target.object")
         self.assertEqual((d["chosen"], d["current"], d["latencyMs"]), ("", self.SPEAKER, 0))
-        self.assertEqual(self.pactl_calls()[-1], "unload-module 536870999", "after the route is cleared, not before")
+        self.assertEqual(self.finder_calls(), ["start", "stop"])
+        conf = (self.rt / "solfa" / "raop-discover.conf").read_text()
+        self.assertIn('node.group = "pipewire.dummy"', conf, "the speaker keeps one clock")
 
     def test_back_to_the_default_clears_the_route_even_while_the_speaker_is_away(self):
         # The Sonos went away and the stream fell back to the speaker by
@@ -1705,10 +1715,9 @@ class BridgeTest(unittest.TestCase):
         self.wait_ready(c)
         c.call("audio.set", {"output": self.SONOS})
         end = time.time() + 10
-        while time.time() < end and self.pactl_calls().count("load-module module-raop-discover") < 2:
+        while time.time() < end and self.finder_calls().count("start") < 2:
             time.sleep(0.2)
-        calls = [l for l in self.pactl_calls() if "module" in l]
-        self.assertEqual(calls[:3], ["load-module module-raop-discover", "unload-module 536870999", "load-module module-raop-discover"])
+        self.assertEqual(self.finder_calls()[:3], ["start", "stop", "start"])
 
     def test_opening_the_picker_while_the_speaker_is_away_looks_again_at_once(self):
         self.pipewire(sinks=("speaker",))
@@ -1717,8 +1726,7 @@ class BridgeTest(unittest.TestCase):
         c.call("audio.set", {"output": self.SONOS})
         c.call("audio.watch", {"open": True})
         c.call("audio.watch", {"open": True})  # already open: nothing more
-        self.assertEqual([l for l in self.pactl_calls() if "module" in l],
-                         ["load-module module-raop-discover", "unload-module 536870999", "load-module module-raop-discover"])
+        self.assertEqual(self.finder_calls(), ["start", "stop", "start"])
 
     def test_a_chosen_speaker_that_comes_back_gets_the_stream_again(self):
         self.pipewire(sinks=("speaker",))
@@ -1741,9 +1749,9 @@ class BridgeTest(unittest.TestCase):
         self.wait_ready(c)
         d = c.call("audio.watch", {"open": True})["data"]
         self.assertEqual(d["airplay"], "searching")
-        self.assertEqual(self.pactl_calls().count("load-module module-raop-discover"), 1)
+        self.assertEqual(self.finder_calls(), ["start"])
         c.call("audio.watch", {"open": False})
-        self.assertEqual(self.pactl_calls()[-1], "unload-module 536870999")
+        self.assertEqual(self.finder_calls(), ["start", "stop"])
         self.assertEqual(c.call("audio.watch", {"open": "yes"})["error"], "bad-args")
 
     def test_discovery_the_user_runs_is_theirs(self):
@@ -1752,14 +1760,14 @@ class BridgeTest(unittest.TestCase):
         self.wait_ready(c)
         self.assertEqual(c.call("audio.watch", {"open": True})["data"]["airplay"], "on")
         c.call("audio.watch", {"open": False})
-        self.assertFalse([l for l in self.pactl_calls() if "module" in l], "never loaded twice, never unloaded")
+        self.assertEqual(self.finder_calls(), [], "never a second discovery next to theirs")
 
     def test_without_pipewire_zeroconf_airplay_is_missing(self):
         self.pipewire(sinks=("speaker",), airplay=False)
         c = self.start()
         self.wait_ready(c)
         self.assertEqual(c.call("audio.watch", {"open": True})["data"]["airplay"], "missing")
-        self.assertNotIn("load-module module-raop-discover", self.pactl_calls())
+        self.assertEqual(self.finder_calls(), [])
 
     def test_audio_set_refuses_what_is_not_an_output_name(self):
         c = self.start()
@@ -1768,29 +1776,36 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(c.call("audio.set", {"output": "", "extra": 1})["error"], "bad-args")
         self.assertEqual(self.pactl_calls(), [])
 
-    def test_turning_solfa_off_and_quitting_unload_the_discovery_it_loaded(self):
+    def test_turning_solfa_off_and_quitting_stop_the_discovery_it_runs(self):
         self.pipewire()
         c = self.start()
         self.wait_ready(c)
         c.call("audio.set", {"output": self.SONOS})
         c.call("engine.stop")
-        self.assertEqual(self.pactl_calls()[-1], "unload-module 536870999", "off: no speaker to keep")
+        self.assertEqual(self.finder_calls(), ["start", "stop"], "off: no speaker to keep")
         c.call("engine.start")
-        self.assertEqual(self.pactl_calls()[-1], "load-module module-raop-discover")
         c.call("bridge.quit")
         self.proc.wait(15)
-        self.assertEqual(self.pactl_calls()[-1], "unload-module 536870999")
-        self.assertFalse((self.rt / "solfa" / "raop-module").exists())
+        self.assertEqual(self.finder_calls(), ["start", "stop", "start", "stop"])
 
-    def test_a_new_bridge_takes_over_the_discovery_a_crashed_one_left(self):
-        self.pipewire(modules=((536870999, "module-raop-discover"),))
-        (self.rt / "solfa").mkdir(parents=True, exist_ok=True)
-        (self.rt / "solfa" / "raop-module").write_text("536870999\n")
+    def test_discovery_ends_with_a_bridge_that_dies(self):
+        self.pipewire()
         c = self.start()
         self.wait_ready(c)
-        c.call("audio.watch", {"open": True})
-        c.call("audio.watch", {"open": False})
-        self.assertEqual([l for l in self.pactl_calls() if "module" in l], ["unload-module 536870999"])
+        c.call("audio.set", {"output": self.SONOS})
+        self.proc.kill()
+        self.proc.wait(5)
+        end = time.time() + 5
+        while time.time() < end and self.finder_calls() != ["start", "stop"]:
+            time.sleep(0.1)
+        self.assertEqual(self.finder_calls(), ["start", "stop"])
+
+    def finder_calls(self):
+        time.sleep(0.3)  # the fake writes "start" once its shell runs
+        try:
+            return [l.split()[0] for l in self.finder_log.read_text().splitlines()]
+        except OSError:
+            return []
 
 class PureTest(unittest.TestCase):
     """Functions of the bridge that need no process."""

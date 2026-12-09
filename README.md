@@ -96,11 +96,14 @@ AirPlay speakers need PipeWire's Zeroconf support:
 omarchy pkg add pipewire-zeroconf
 ```
 
-Solfa then looks for speakers (PipeWire's `module-raop-discover`, loaded and
-unloaded by Solfa) only while the menu is open or an AirPlay speaker is chosen
-and Solfa is on; discovery you run yourself is left alone. An AirPlay speaker
-plays about 2 s behind the computer: the synced lyrics wait for it, the time
-and the progress do not. Solfa never changes the speaker's own volume.
+Solfa then looks for speakers (PipeWire's RAOP discovery, in a small
+`pipewire` client of its own that ends with Solfa) only while the menu is open
+or an AirPlay speaker is chosen and Solfa is on; discovery you run yourself is
+left alone. Its speakers keep PipeWire's Dummy-Driver as their clock, so a
+notification or any other sound on the computer does not make them drop out.
+An AirPlay speaker plays about 2 s behind the computer: the synced lyrics wait
+for it, the time and the progress do not. Solfa never changes the speaker's
+own volume.
 
 The speaker talks back to the computer over UDP (PipeWire's RAOP timing and
 control ports, 6001-6002): with a firewall such as `ufw`, it plays nothing
