@@ -56,6 +56,7 @@ PROGRAMS = {
     "pactl": "/usr/bin/pactl",
     "pw-metadata": "/usr/bin/pw-metadata",
     "pipewire": "/usr/bin/pipewire",
+    "pacat": "/usr/bin/pacat",
 }
 
 
@@ -925,10 +926,13 @@ RAOP_MODULE_FILE = env_path("SOLFA_RAOP_MODULE_FILE", pathlib.Path("/usr/lib/pip
 # 1500 by default in PipeWire; a Sonos takes 500). Every press (pause, a
 # seek) is heard this much later. PipeWire does not report it to the engine.
 RAOP_LATENCY_MS = 500
-# A speaker's AirPlay session stays open this long after the sound stops: a
-# song resumed within it plays at once, not after a 2 s handshake. The
-# speaker is Solfa's meanwhile.
-RAOP_KEEP_SECONDS = 600
+# A speaker's AirPlay session is kept this long after a pause, so a song
+# resumed meanwhile plays at once, not after a 2 s handshake. A Sonos ends
+# a session that sends nothing for about a minute (and a resumed stale one
+# a few seconds later): a silent stream (pacat at volume 0) keeps it fed.
+# The speaker is Solfa's meanwhile.
+RAOP_KEEP_SECONDS = env_number("SOLFA_RAOP_KEEP_SECONDS", 600, 0.5, 3600)
+KEEPER_PROPS = 'application.id="' + PLUGIN_ID + '.keep-alive" application.name="Solfa keep-alive"'
 RAOP_SEARCH_SECONDS = 8   # "Looking for AirPlay speakers" this long after discovery starts
 # PipeWire drops an AirPlay speaker's sink when its session fails (a firewall
 # in the way, the speaker asleep) and does not bring it back while discovery
@@ -955,10 +959,9 @@ context.modules = [
   { name = libpipewire-module-raop-discover
     args = { raop.latency.ms = @LATENCY@
              stream.rules = [ { matches = [ { raop.ip = "~.*" } ]
-                                actions = { create-stream = { stream.props = {
-                                  node.group = "pipewire.dummy" session.suspend-timeout-seconds = @KEEP@ } } } } ] } }
+                                actions = { create-stream = { stream.props = { node.group = "pipewire.dummy" } } } } ] } }
 ]
-""".replace("@LATENCY@", str(RAOP_LATENCY_MS)).replace("@KEEP@", str(RAOP_KEEP_SECONDS))
+""".replace("@LATENCY@", str(RAOP_LATENCY_MS))
 # The speaker ended the session (another app took it, it went to sleep): the
 # discovery client logs this, on stderr: "[E][time] mod.raop-sink | [module-
 # raop-sink: 1504 rtsp_error()] error -32" (warnings, [W], are not it).
@@ -1107,6 +1110,12 @@ class Audio:
         self.page_lock = asyncio.Lock()
         self.drop_at = 0.0        # when a speaker last ended a session Solfa was playing on
         self.dropping = False
+        self.pacat = os.environ.get("SOLFA_PACAT") or program("pacat")
+        self.keeper = None        # the silent stream that keeps a paused speaker's session
+        self.keeper_sink = ""
+        self.keeper_lock = asyncio.Lock()
+        self.sounding_at = 0.0    # monotonic: when Solfa last played on a speaker
+        self.keep_handle = None
 
     # ---- the speaker's volume (an AirPlay speaker: Solfa's volume is the speaker's)
 
@@ -1237,12 +1246,73 @@ class Audio:
                     await eng.page_call("transport", {"action": "pause"}, timeout=5)
                 self.drop_at = time.time()
             self.applied = None
+            self.sounding_at = 0.0  # nothing to keep any more
+            await self.stop_keeper()
             if self.finding:
                 await self.stop_finder()
                 if await self.discovery(self.wants_discovery()):
                     await self.refresh()
         finally:
             self.dropping = False
+
+    # ---- a paused speaker's session, kept
+
+    def keep_soon(self):
+        if self.engaged:
+            asyncio.get_running_loop().create_task(self.keep())
+
+    async def keep(self):
+        """Feed a paused speaker silence for RAOP_KEEP_SECONDS after the
+        sound stops, so its session stays open; stop at play, at the end of
+        that time, or when the sound leaves the speaker."""
+        async with self.keeper_lock:
+            eng = self.bridge.engine
+            p = eng.player or {}
+            sp = self.speaker() if eng.status == "ready" and p.get("videoId") else None
+            now = time.monotonic()
+            if sp and p.get("playing"):
+                self.sounding_at = now
+            left = RAOP_KEEP_SECONDS - (now - self.sounding_at) if self.sounding_at else 0
+            want = bool(sp) and bool(self.pacat) and not p.get("playing") and left > 0 and not self.dropping
+            if want and (self.keeper is None or self.keeper.returncode is not None or self.keeper_sink != sp["name"]):
+                await self.stop_keeper()
+                await self.start_keeper(sp["name"])
+            elif not want:
+                await self.stop_keeper()
+            if self.keep_handle:
+                self.keep_handle.cancel()
+                self.keep_handle = None
+            if want:
+                self.keep_handle = asyncio.get_running_loop().call_later(left + 0.1, self.keep_soon)
+
+    async def start_keeper(self, sink):
+        try:
+            zero = open("/dev/zero", "rb")
+        except OSError:
+            return
+        with zero:
+            try:
+                self.keeper = await asyncio.create_subprocess_exec(
+                    self.pacat, "--playback", "--device=" + sink, "--volume=0", "--raw", "--format=s16le",
+                    "--rate=44100", "--channels=2", stdin=zero, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL, env=child_env({"PULSE_PROP_OVERRIDE": KEEPER_PROPS}),
+                    preexec_fn=die_with_parent)
+                self.keeper_sink = sink
+            except OSError as e:
+                log("audio: keep-alive did not start:", repr(e))
+
+    async def stop_keeper(self):
+        proc, self.keeper, self.keeper_sink = self.keeper, None, ""
+        if proc is None or proc.returncode is not None:
+            return
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), 3)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
 
     @property
     def available(self):
@@ -1433,6 +1503,7 @@ class Audio:
                 self.bridge.broadcast("player", self.overlay(self.bridge.engine.player))
         if self.page_off_target():
             await self.reconcile_page()
+        self.keep_soon()
         # A chosen speaker away while Solfa plays on: look again in a while.
         away = self.finding and self.chosen.startswith("raop_sink.") and not state["found"]
         if away and self.rescan_handle is None:
@@ -1493,6 +1564,9 @@ class Audio:
         if self.rescan_handle:
             self.rescan_handle.cancel()
             self.rescan_handle = None
+        if self.keep_handle:
+            self.keep_handle.cancel()
+        await self.stop_keeper()
         await self.stop_finder()
 
 
@@ -2310,6 +2384,7 @@ class Engine:
             self.bridge.broadcast("player", self.bridge.audio.overlay(data))
             if self.bridge.audio.engaged and self.bridge.audio.page_off_target():
                 asyncio.get_running_loop().create_task(self.bridge.audio.reconcile_page())
+            self.bridge.audio.keep_soon()
             self.bridge.remember(data)
         elif kind == "queue":
             self.queue_version = data.get("version", 0)

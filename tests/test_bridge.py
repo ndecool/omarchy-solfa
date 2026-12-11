@@ -148,12 +148,21 @@ class BridgeTest(unittest.TestCase):
                            "echo \"start $*\" >> \"$log\"\n"
                            "while :; do sleep 0.05; done\n")
         fake_pw.chmod(0o755)
+        # pacat (the keep-alive): logs start <args> / stop.
+        self.keeper_log = self.tmp / "keeper.log"
+        fake_pacat = self.tmp / "pacat"
+        fake_pacat.write_text("#!/bin/sh\nlog=" + str(self.keeper_log) + "\n"
+                              "trap 'echo stop >> \"$log\"; exit 0' TERM\n"
+                              "echo \"start $* $PULSE_PROP_OVERRIDE\" >> \"$log\"\n"
+                              "while :; do sleep 0.05; done\n")
+        fake_pacat.chmod(0o755)
         self.events = FakeHyprEvents(self.rt / "hypr.sock")
         self.env = dict(os.environ,
                         SOLFA_RUNTIME_DIR=str(self.rt / "solfa"), SOLFA_PROFILE_DIR=str(self.profile),
                         SOLFA_STATE_DIR=str(self.tmp / "state"), SOLFA_CACHE_DIR=str(self.tmp / "cache"),
                         SOLFA_BROWSER=str(FAKE), SOLFA_HYPRCTL=str(fake_ctl), SOLFA_HYPR_EVENTS=str(self.rt / "hypr.sock"),
                         SOLFA_PACTL=str(fake_pactl), SOLFA_PW_METADATA=str(fake_meta), SOLFA_PIPEWIRE=str(fake_pw),
+                        SOLFA_PACAT=str(fake_pacat),
                         SOLFA_RAOP_MODULE_FILE=str(self.tmp / "libpipewire-module-raop-discover.so"),
                         SOLFA_CHECK_EVERY="2", SOLFA_SIGNIN_COOLDOWN="0")
         self.env.pop("SOLFA_NO_LAUNCH", None)
@@ -1701,7 +1710,7 @@ class BridgeTest(unittest.TestCase):
         conf = (self.rt / "solfa" / "raop-discover.conf").read_text()
         self.assertIn('node.group = "pipewire.dummy"', conf, "the speaker keeps one clock")
         self.assertIn("raop.latency.ms = 500", conf)
-        self.assertIn("session.suspend-timeout-seconds = 600", conf, "a resumed song needs no new session")
+        self.assertNotIn("suspend-timeout", conf, "a Sonos ends a silent session anyway: Solfa feeds it instead")
 
     def test_on_a_speaker_solfas_volume_is_the_speakers(self):
         self.pipewire()
@@ -1748,6 +1757,50 @@ class BridgeTest(unittest.TestCase):
         while time.time() < end and self.finder_calls().count("start") < 2:
             time.sleep(0.2)
         self.assertEqual(self.finder_calls(), ["start", "stop", "start"])
+
+    def keeper_calls(self, settle=0.4):
+        time.sleep(settle)
+        try:
+            return self.keeper_log.read_text().splitlines()
+        except OSError:
+            return []
+
+    def test_a_paused_speaker_is_fed_silence_for_a_while(self):
+        self.pipewire(engine_on=1614)
+        c = self.start(SOLFA_RAOP_KEEP_SECONDS="3")
+        self.wait_ready(c)
+        c.call("audio.set", {"output": self.SONOS})
+        self.assertEqual(self.keeper_calls(), [], "playing: nothing to keep")
+        c.call("transport", {"action": "pause"})
+        calls = self.keeper_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--device=" + self.SONOS, calls[0])
+        self.assertIn("--volume=0", calls[0])
+        self.assertIn('application.id="io.github.sirallap.solfa.keep-alive"', calls[0], "never mistaken for the engine")
+        c.call("transport", {"action": "play"})
+        self.assertEqual(self.keeper_calls()[1:], ["stop"], "the song feeds it again")
+        c.call("transport", {"action": "pause"})
+        self.assertEqual(len(self.keeper_calls()), 3)
+        self.assertEqual(self.keeper_calls(settle=3.5)[-1], "stop", "kept only so long")
+
+    def test_a_paused_computer_output_is_fed_nothing(self):
+        self.pipewire()
+        c = self.start(SOLFA_RAOP_KEEP_SECONDS="3")
+        self.wait_ready(c)
+        c.call("audio.set", {"output": ""})
+        c.call("transport", {"action": "pause"})
+        self.assertEqual(self.keeper_calls(), [])
+
+    def test_a_speaker_taken_while_kept_is_let_go(self):
+        self.pipewire(engine_on=1614)
+        c = self.start()
+        self.wait_ready(c)
+        c.call("audio.set", {"output": self.SONOS})
+        c.call("transport", {"action": "pause"})
+        self.assertEqual(len(self.keeper_calls()), 1)
+        self.drop()
+        self.assertEqual(self.keeper_calls(settle=1.5)[-1], "stop")
+        self.assertEqual(len(self.keeper_calls()), 2, "not started again")
 
     def test_a_session_ended_while_paused_pauses_nothing(self):
         self.pipewire(engine_on=1614)

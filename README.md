@@ -102,9 +102,10 @@ or an AirPlay speaker is chosen and Solfa is on; discovery you run yourself is
 left alone. Its speakers keep PipeWire's Dummy-Driver as their clock, so a
 notification or any other sound on the computer does not make them drop out.
 An AirPlay speaker plays about 0.75 s behind the computer: the synced lyrics
-wait for it, the time and the progress do not. Its session stays open 10
-minutes after the sound stops, so a song resumed meanwhile plays at once (the
-speaker is Solfa's for those minutes).
+wait for it, the time and the progress do not. Its session is kept 10 minutes
+after a pause (Solfa feeds it silence: a Sonos ends a silent session after
+about a minute), so a song resumed meanwhile plays at once (the speaker is
+Solfa's for those minutes).
 
 On an AirPlay speaker, Solfa's volume (the slider, `-`/`=`, the wheel, mute) is
 the speaker's own volume, remembered for each speaker (30 % the first time) and
