@@ -521,7 +521,11 @@ Item {
         root.queueVersion = (msg.data && msg.data.version) || 0
         root.queueChanged()
         break
-      case "audio": root.audio = msg.data || root.audio; break
+      case "audio":
+        // A speaker that ended the session Solfa was playing on: paused, said once.
+        if (msg.data && msg.data.dropAt && msg.data.dropAt !== root.audio.dropAt) root.report("speaker-dropped")
+        root.audio = msg.data || root.audio
+        break
     }
   }
 

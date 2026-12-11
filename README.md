@@ -81,11 +81,11 @@ Premium account gains nothing from. Switching browsers may ask you to sign in ag
 
 ## Play on another speaker
 
-`O` in the panel, or the speaker chip under the volume, opens **Play on**: the
+`O` in the panel, or the AirPlay mark between the song's times, opens **Play on**: the
 system's default output, every PipeWire output (speakers, headphones, HDMI,
 Bluetooth) and AirPlay speakers, such as a Sonos or a HomePod. `↑`/`↓` move,
 `↵` picks, `esc` closes. Only Solfa moves: the rest of the system, your own
-browser included, keeps its output. The chip names the output while it is not
+browser included, keeps its output. The mark names the output while it is not
 the default one, and Solfa remembers the choice (the `audioOutput` setting):
 the sound goes back there whenever the speaker is on the network again, and to
 the default output meanwhile.
@@ -101,9 +101,17 @@ Solfa then looks for speakers (PipeWire's RAOP discovery, in a small
 or an AirPlay speaker is chosen and Solfa is on; discovery you run yourself is
 left alone. Its speakers keep PipeWire's Dummy-Driver as their clock, so a
 notification or any other sound on the computer does not make them drop out.
-An AirPlay speaker plays about 2 s behind the computer: the synced lyrics wait
-for it, the time and the progress do not. Solfa never changes the speaker's
-own volume.
+An AirPlay speaker plays about 0.75 s behind the computer: the synced lyrics
+wait for it, the time and the progress do not. Its session stays open 10
+minutes after the sound stops, so a song resumed meanwhile plays at once (the
+speaker is Solfa's for those minutes).
+
+On an AirPlay speaker, Solfa's volume (the slider, `-`/`=`, the wheel, mute) is
+the speaker's own volume, remembered for each speaker (30 % the first time) and
+set again each time Solfa connects to it; the page plays at full level, and
+gets its own volume back when the sound leaves the speaker. When another app
+takes the speaker (the Sonos app, a phone), Solfa pauses and says so, rather
+than playing on into nothing.
 
 The speaker talks back to the computer over UDP (PipeWire's RAOP timing and
 control ports, 6001-6002): with a firewall such as `ufw`, it plays nothing
@@ -162,8 +170,9 @@ The YouTube Music page grows while it is open (its own heap, tens of MB an
 hour). Past 400 MB of heap, 800 MB for the page's process (skipping songs grows
 that, not the heap), or 12 hours, the bridge swaps it for a fresh
 page in a new process at the next quiet moment: between two songs (the next
-song waits a few seconds) or after two minutes paused. The queue, the song,
-its place when paused, the volume, repeat and shuffle all come back. The
+song waits a few seconds). Never while paused: the page would bring the song
+back, which on an AirPlay speaker wakes it up. The queue, the song,
+its place, the volume, repeat and shuffle all come back. The
 engine also starts without extensions, without a spare renderer and without
 the address bar's hidden pages. `SOLFA_RECYCLE_HEAP_MB`, `SOLFA_RECYCLE_RSS_MB`,
 `SOLFA_RECYCLE_HOURS` and `SOLFA_RECYCLE_IDLE` (seconds) change the limits — the

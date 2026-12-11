@@ -252,7 +252,7 @@ STUCK_AFTER = 2           # failed liveness checks in a row
 CHECK_EVERY = float(os.environ.get("SOLFA_CHECK_EVERY") or 20.0)  # seconds of page silence before a liveness check
 # The page grows while it is open; past this JS heap (MB) or this age
 # (hours) it is swapped for a fresh one at the next quiet moment: a song
-# boundary, or a pause of RECYCLE_IDLE seconds. The page's process also
+# boundary while one plays (never while paused). The page's process also
 # grows outside the JS heap (each skip loads media): past RECYCLE_RSS_MB
 # (its memory in MB, swap included) it is swapped too.
 
@@ -262,7 +262,7 @@ CHECK_EVERY = float(os.environ.get("SOLFA_CHECK_EVERY") or 20.0)  # seconds of p
 RECYCLE_HEAP_MB = env_number("SOLFA_RECYCLE_HEAP_MB", 400, 200, 700)
 RECYCLE_RSS_MB = env_number("SOLFA_RECYCLE_RSS_MB", 800, 300, 8000)
 RECYCLE_HOURS = env_number("SOLFA_RECYCLE_HOURS", 12, 1, 72)
-RECYCLE_IDLE = float(os.environ.get("SOLFA_RECYCLE_IDLE") or 120)
+RECYCLE_IDLE = float(os.environ.get("SOLFA_RECYCLE_IDLE") or 120)  # longest wait between two looks
 RECYCLE_CHECK = float(os.environ.get("SOLFA_RECYCLE_CHECK") or 300)  # seconds between heap reads
 RECYCLE_MIN_AGE = float(os.environ.get("SOLFA_RECYCLE_MIN_AGE") or 3600)  # never twice within this (s)
 START_WATCH = 10.0        # seconds after a fresh start in which a song that starts by itself is paused
@@ -921,9 +921,14 @@ ENGINE_AUDIO_PROPS = 'application.id="' + AUDIO_APP_ID + '" application.name="So
 RAOP_MODULE = "module-raop-discover"
 # Shipped by pipewire-zeroconf: without it there are no AirPlay speakers.
 RAOP_MODULE_FILE = env_path("SOLFA_RAOP_MODULE_FILE", pathlib.Path("/usr/lib/pipewire-0.3/libpipewire-module-raop-discover.so"))
-# module-raop-sink's raop.latency.ms default: the speaker plays a sample this
-# long after it is sent. PipeWire does not report it back to the engine.
-RAOP_LATENCY_MS = 1500
+# How long after a sample is sent the speaker plays it (raop.latency.ms,
+# 1500 by default in PipeWire; a Sonos takes 500). Every press (pause, a
+# seek) is heard this much later. PipeWire does not report it to the engine.
+RAOP_LATENCY_MS = 500
+# A speaker's AirPlay session stays open this long after the sound stops: a
+# song resumed within it plays at once, not after a 2 s handshake. The
+# speaker is Solfa's meanwhile.
+RAOP_KEEP_SECONDS = 600
 RAOP_SEARCH_SECONDS = 8   # "Looking for AirPlay speakers" this long after discovery starts
 # PipeWire drops an AirPlay speaker's sink when its session fails (a firewall
 # in the way, the speaker asleep) and does not bring it back while discovery
@@ -940,7 +945,7 @@ RAOP_RESCAN_SECONDS = env_number("SOLFA_RAOP_RESCAN_SECONDS", 30, 0.2, 3600)
 # no stream properties.)
 RAOP_CONF_PATH = RUNTIME_DIR / "raop-discover.conf"
 RAOP_CONF = """\
-context.properties = { core.daemon = false log.level = 1 }
+context.properties = { core.daemon = false log.level = 2 }
 context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert support.* = support/libspa-support }
 context.modules = [
   { name = libpipewire-module-rt args = { nice.level = -11 } flags = [ ifexists nofail ] }
@@ -948,10 +953,20 @@ context.modules = [
   { name = libpipewire-module-client-node }
   { name = libpipewire-module-adapter }
   { name = libpipewire-module-raop-discover
-    args = { stream.rules = [ { matches = [ { raop.ip = "~.*" } ]
-                                actions = { create-stream = { stream.props = { node.group = "pipewire.dummy" } } } } ] } }
+    args = { raop.latency.ms = @LATENCY@
+             stream.rules = [ { matches = [ { raop.ip = "~.*" } ]
+                                actions = { create-stream = { stream.props = {
+                                  node.group = "pipewire.dummy" session.suspend-timeout-seconds = @KEEP@ } } } } ] } }
 ]
-"""
+""".replace("@LATENCY@", str(RAOP_LATENCY_MS)).replace("@KEEP@", str(RAOP_KEEP_SECONDS))
+# The speaker ended the session (another app took it, it went to sleep): the
+# discovery client logs this, on stderr: "[E][time] mod.raop-sink | [module-
+# raop-sink: 1504 rtsp_error()] error -32" (warnings, [W], are not it).
+RAOP_DROP = re.compile(r"^\[E\]\[[^\]]*\] mod\.raop-sink\b.*\berror -\d+")
+# Solfa's own volume for each AirPlay speaker (its output_key), and the
+# page's volume from before a speaker took over, for when it gives back.
+SPEAKERS_PATH = STATE_DIR / "speakers.json"
+SPEAKER_FIRST_VOLUME = 30
 
 
 def die_with_parent():
@@ -1085,6 +1100,149 @@ class Audio:
         self.clear_all = False    # the next refresh clears every engine stream's route
         self.rescan_handle = None
         self.last = None
+        # Solfa's volume per AirPlay speaker, and the page's own volume from
+        # before a speaker took over ({"volume", "muted"}, or None).
+        self.levels, self.page = self.load_speakers()
+        self.applied = None       # the speaker sink whose volume was set (its index)
+        self.page_lock = asyncio.Lock()
+        self.drop_at = 0.0        # when a speaker last ended a session Solfa was playing on
+        self.dropping = False
+
+    # ---- the speaker's volume (an AirPlay speaker: Solfa's volume is the speaker's)
+
+    @staticmethod
+    def load_speakers():
+        try:
+            data = json.loads(SPEAKERS_PATH.read_text())
+        except (OSError, ValueError):
+            data = {}
+        levels = {}
+        for key, v in (data.get("volumes") or {}).items() if isinstance(data, dict) else ():
+            if isinstance(v, dict) and isinstance(v.get("volume"), int) and 0 <= v["volume"] <= 100:
+                levels[key] = {"volume": v["volume"], "muted": v.get("muted") is True}
+        page = data.get("page") if isinstance(data, dict) else None
+        if not (isinstance(page, dict) and isinstance(page.get("volume"), int) and 0 <= page["volume"] <= 100):
+            page = None
+        return levels, page
+
+    def save_speakers(self):
+        if refuse_if_real_path(SPEAKERS_PATH, "speaker volumes"):
+            return
+        with contextlib.suppress(OSError):
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = SPEAKERS_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"volumes": self.levels, "page": self.page}))
+            os.replace(tmp, SPEAKERS_PATH)
+
+    def speaker(self):
+        """The AirPlay speaker the engine plays on (or will), else None."""
+        cur = current_output(self.streams, self.outputs, self.chosen, self.default) if self.available else None
+        return cur if cur and cur["kind"] == "airplay" else None
+
+    def level(self, sp):
+        return self.levels.get(sp["key"]) or {"volume": SPEAKER_FIRST_VOLUME, "muted": False}
+
+    def overlay(self, player):
+        """The player as the shell sees it: on a speaker, its volume is the speaker's."""
+        sp = self.speaker()
+        if not sp or not isinstance(player, dict) or not player:
+            return player
+        return dict(player, **self.level(sp))
+
+    async def set_level(self, level=None, muted=None):
+        """The shell's volume or mute, on a speaker: the speaker's own volume
+        (PipeWire sends it to the speaker at once, past the audio delay)."""
+        sp = self.speaker()
+        if not sp:
+            raise PageError("no-speaker", "the sound is not on a speaker any more")
+        cur = dict(self.level(sp))
+        if level is not None:
+            cur["volume"] = level
+            cur["muted"] = False if level > 0 else cur["muted"]
+        if muted is not None:
+            cur["muted"] = muted
+        self.levels[sp["key"]] = cur
+        self.save_speakers()
+        await self.push_level(sp)
+        self.bridge.broadcast("player", self.overlay(self.bridge.engine.player))
+        return {"volume": cur["volume"], "muted": cur["muted"]}
+
+    async def push_level(self, sp):
+        """The remembered volume onto the speaker's sink: sent now if its
+        session is open, else when the next one opens."""
+        cur = self.level(sp)
+        await self.run(self.pactl, "set-sink-volume", sp["name"], str(cur["volume"]) + "%")
+        await self.run(self.pactl, "set-sink-mute", sp["name"], "1" if cur["muted"] else "0")
+        self.applied = sp["index"]
+
+    async def reconcile_page(self):
+        """On a speaker the page plays at 100 % (the speaker sets the level);
+        off it, the page gets back the volume it had before."""
+        eng = self.bridge.engine
+        raw = eng.player or {}
+        if eng.status != "ready" or not raw.get("videoId") or not isinstance(raw.get("volume"), int):
+            return
+        async with self.page_lock:
+            try:
+                if self.speaker():
+                    if self.page is None:
+                        self.page = {"volume": raw["volume"], "muted": bool(raw.get("muted"))}
+                        self.save_speakers()
+                    if raw["volume"] != 100:
+                        await eng.page_call("volume", {"level": 100}, timeout=5)
+                    if raw.get("muted"):
+                        await eng.page_call("mute", {"muted": False}, timeout=5)
+                elif self.page is not None:
+                    await eng.page_call("volume", {"level": self.page["volume"]}, timeout=5)
+                    if self.page["muted"]:
+                        await eng.page_call("mute", {"muted": True}, timeout=5)
+                    self.page = None
+                    self.save_speakers()
+            except (CdpError, PageError) as e:
+                log("audio: page volume:", e)
+
+    def page_off_target(self):
+        """Whether the page's volume needs reconcile_page (cheap, per push)."""
+        raw = self.bridge.engine.player or {}
+        if not raw.get("videoId"):
+            return False
+        if self.speaker():
+            return raw.get("volume") != 100 or bool(raw.get("muted")) or self.page is None
+        return self.page is not None
+
+    # ---- the speaker ends the session
+
+    async def read_finder(self, proc):
+        """The discovery client's log: a speaker that ended its session."""
+        while True:
+            line = await proc.stdout.readline()
+            if not line:
+                return
+            if proc is self.finder and RAOP_DROP.search(line.decode("utf-8", "replace")):
+                asyncio.get_running_loop().create_task(self.dropped())
+
+    async def dropped(self):
+        """Another app took the speaker (or it went to sleep): Solfa would go
+        on playing into nothing, and come back on the speaker by surprise at
+        the next page load. It pauses instead, and the next play opens a new
+        session (discovery starts again: PipeWire keeps the dead sink)."""
+        if self.dropping:
+            return
+        self.dropping = True
+        try:
+            sp, eng = self.speaker(), self.bridge.engine
+            log("audio: the speaker ended the session" + (" (" + sp["label"] + ")" if sp else ""))
+            if sp and eng.status == "ready" and (eng.player or {}).get("playing"):
+                with contextlib.suppress(CdpError, PageError):
+                    await eng.page_call("transport", {"action": "pause"}, timeout=5)
+                self.drop_at = time.time()
+            self.applied = None
+            if self.finding:
+                await self.stop_finder()
+                if await self.discovery(self.wants_discovery()):
+                    await self.refresh()
+        finally:
+            self.dropping = False
 
     @property
     def available(self):
@@ -1132,7 +1290,7 @@ class Audio:
                 "outputs": [{"name": o["name"], "key": o["key"], "label": o["label"], "kind": o["kind"]} for o in self.outputs],
                 "chosen": self.chosen, "found": not self.chosen or any(o["key"] == self.chosen for o in self.outputs),
                 "current": cur["name"] if cur else "", "default": self.default,
-                "latencyMs": cur["latencyMs"] if cur else 0, "airplay": airplay}
+                "latencyMs": cur["latencyMs"] if cur else 0, "airplay": airplay, "dropAt": self.drop_at}
 
     async def choose(self, name):
         key = output_key(name)
@@ -1198,8 +1356,9 @@ class Audio:
                 f.write(RAOP_CONF)
             self.finder = await asyncio.create_subprocess_exec(
                 self.pipewire, "-c", str(RAOP_CONF_PATH), stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=child_env(),
-                preexec_fn=die_with_parent)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                env=child_env({"PIPEWIRE_LOG_SYSTEMD": "false"}), preexec_fn=die_with_parent)
+            asyncio.get_running_loop().create_task(self.read_finder(self.finder))
         except OSError as e:
             log("audio: AirPlay discovery did not start:", repr(e))
             return False
@@ -1262,9 +1421,18 @@ class Audio:
         # PipeWire moves them a moment later: shown where they are going.
         self.streams = [(oid, moved.get(oid, sink)) for oid, sink in self.streams]
         state = self.describe()
+        sp = self.speaker()
+        if sp and sp["index"] != self.applied:
+            await self.push_level(sp)
+        elif not sp:
+            self.applied = None
         if state != self.last:
             self.last = state
             self.bridge.broadcast("audio", state)
+            if self.bridge.engine.player:
+                self.bridge.broadcast("player", self.overlay(self.bridge.engine.player))
+        if self.page_off_target():
+            await self.reconcile_page()
         # A chosen speaker away while Solfa plays on: look again in a while.
         away = self.finding and self.chosen.startswith("raop_sink.") and not state["found"]
         if away and self.rescan_handle is None:
@@ -1671,7 +1839,6 @@ class Engine:
         self.page_since = time.monotonic()  # when this page (document) was loaded
         self.heap_mb = 0.0                  # its JS heap, as last read
         self.renderer_mb = 0.0              # its process's memory, as last read
-        self.paused_since = time.monotonic()
         self.armed = False                  # the agent pauses at the next song for a recycle
         self.recycling = False
         # This engine was launched as a start of Solfa (not a crash restart,
@@ -1998,7 +2165,7 @@ class Engine:
         self.bridge.signin_verdict(self.account)
         self.set_status("ready")
         self.bridge.remember(self.player)
-        self.bridge.broadcast("player", self.player)
+        self.bridge.broadcast("player", self.bridge.audio.overlay(self.player))
         self.bridge.broadcast("account", self.account)
 
     def schedule_rebind(self):
@@ -2139,12 +2306,10 @@ class Engine:
 
     def on_agent(self, kind, data):
         if kind == "player":
-            if data.get("playing"):
-                self.paused_since = 0.0
-            elif not self.paused_since:
-                self.paused_since = time.monotonic()
             self.player = data
-            self.bridge.broadcast("player", data)
+            self.bridge.broadcast("player", self.bridge.audio.overlay(data))
+            if self.bridge.audio.engaged and self.bridge.audio.page_off_target():
+                asyncio.get_running_loop().create_task(self.bridge.audio.reconcile_page())
             self.bridge.remember(data)
         elif kind == "queue":
             self.queue_version = data.get("version", 0)
@@ -2355,6 +2520,10 @@ class Bridge:
         if op in PAGE_OPS:
             check, timeout = PAGE_OPS[op]
             clean = check(args)
+            # On an AirPlay speaker the volume is the speaker's own (no delay,
+            # and the page keeps its full signal).
+            if op in ("volume", "mute") and self.audio.speaker():
+                return await self.audio.set_level(**clean)
             if op == "eq.set":
                 # Remembered regardless of engine readiness: on_hello() and
                 # recycle() resend it on the page's behalf (same as
@@ -2371,7 +2540,7 @@ class Bridge:
         if op == "hello":
             only(args)
             return {"version": VERSION, "launchKey": LAUNCH_KEY, "engine": self.engine.describe(), "account": self.engine.account,
-                    "player": self.engine.player, "queueVersion": self.engine.queue_version, "shown": self.hypr.shown,
+                    "player": self.audio.overlay(self.engine.player), "queueVersion": self.engine.queue_version, "shown": self.hypr.shown,
                     "browsers": installed_browsers()}
         if op == "ui.attach":
             only(args)
@@ -3025,8 +3194,10 @@ class Bridge:
 
     async def recycle_watch(self):
         """Read the page's heap now and then; when it is due, recycle at the
-        next quiet moment. Playing: the agent is armed and stops at the next
-        song before it sounds. Paused for RECYCLE_IDLE: now."""
+        next quiet moment: between two songs, while one plays (the agent is
+        armed and stops the next song before it sounds). Never while paused:
+        a reload brings the song back in the page, and on an AirPlay speaker
+        that opens a session (the speaker wakes, and played at night)."""
         last_read = 0.0
         while True:
             await asyncio.sleep(min(30.0, RECYCLE_IDLE, RECYCLE_CHECK))
@@ -3041,18 +3212,14 @@ class Bridge:
                 if not self.recycle_due():
                     continue
                 p = eng.player
-                if p.get("ad"):
+                if p.get("ad") or not p.get("playing"):
                     continue
-                if not p.get("playing"):
-                    if eng.paused_since and time.monotonic() - eng.paused_since >= RECYCLE_IDLE:
-                        self.start_recycle(playing=False)
-                else:
-                    # Renewed every round: the arm runs out by itself if
-                    # this bridge goes away.
-                    if not eng.armed:
-                        log("page due for a fresh start (heap", round(eng.heap_mb), "MB, process", round(eng.renderer_mb), "MB): at the next song")
-                    await eng.page_call("session.arm", {"armed": True, "ttl": 3 * min(30.0, RECYCLE_IDLE, RECYCLE_CHECK)})
-                    eng.armed = True
+                # Renewed every round: the arm runs out by itself if
+                # this bridge goes away.
+                if not eng.armed:
+                    log("page due for a fresh start (heap", round(eng.heap_mb), "MB, process", round(eng.renderer_mb), "MB): at the next song")
+                await eng.page_call("session.arm", {"armed": True, "ttl": 3 * min(30.0, RECYCLE_IDLE, RECYCLE_CHECK)})
+                eng.armed = True
             except (CdpError, PageError) as e:
                 log("recycle watch:", e)
             except asyncio.CancelledError:
@@ -3108,7 +3275,6 @@ class Bridge:
             log("recycle failed:", e)
         finally:
             eng.recycling = False
-            eng.paused_since = 0.0 if eng.player.get("playing") else time.monotonic()
             with contextlib.suppress(CdpError, PageError):
                 await eng.refresh_state()
 

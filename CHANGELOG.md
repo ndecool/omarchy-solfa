@@ -4,7 +4,10 @@
 
 - Play on another output: `O` in the panel, or the AirPlay mark between the song's times, lists where the sound can go — the system's default output, every PipeWire output (speakers, headphones, HDMI, Bluetooth) and AirPlay speakers such as a Sonos or a HomePod. The mark names the output while it is not the default one. Solfa remembers the choice and sends the sound back there whenever the speaker comes back on the network. Only Solfa moves: the rest of the system, your own browser included, keeps its output.
 - AirPlay speakers need PipeWire's Zeroconf support (`omarchy pkg add pipewire-zeroconf`); the menu says so when it is missing. Solfa looks for speakers only while the menu is open or an AirPlay speaker is chosen, and a speaker that dropped out is looked for again. Other sounds on the computer (a notification) no longer make the speaker drop out for a moment.
-- Synced lyrics wait for the speaker: an AirPlay speaker plays about 2 s behind, and the lines follow what you hear.
+- Synced lyrics wait for the speaker: an AirPlay speaker plays about 0.75 s behind, and the lines follow what you hear.
+- On an AirPlay speaker, Solfa's volume is the speaker's own volume: at once (no audio delay), remembered for each speaker, and the page keeps its full level. A song resumed within 10 minutes of a pause plays at once (the speaker's session stays open).
+- When another app takes the speaker (the Sonos app, a phone), Solfa pauses and says so. It used to play on into nothing, and came back on the speaker by surprise at the next page refresh.
+- The page is no longer refreshed while paused (only between two songs): the refresh brought the paused song back for a moment.
 
 ## 1.2.0
 

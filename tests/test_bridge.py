@@ -136,11 +136,15 @@ class BridgeTest(unittest.TestCase):
         fake_meta = self.tmp / "pw-metadata"
         fake_meta.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + str(self.meta_log) + "\n")
         fake_meta.chmod(0o755)
-        # The discovery process (`pipewire -c <conf>`): logs start / stop.
+        # The discovery process (`pipewire -c <conf>`): logs start / stop;
+        # SIGUSR1 makes it log what PipeWire logs when a speaker ends a session.
         self.finder_log = self.tmp / "finder.log"
+        self.finder_pid = self.tmp / "finder.pid"
         fake_pw = self.tmp / "pipewire"
         fake_pw.write_text("#!/bin/sh\nlog=" + str(self.finder_log) + "\n"
+                           "echo $$ > " + str(self.finder_pid) + "\n"
                            "trap 'echo stop >> \"$log\"; exit 0' TERM\n"
+                           "trap 'echo \"[E][19:46:58.1] mod.raop-sink | [module-raop-sink: 1504 rtsp_error()] error -32\"' USR1\n"
                            "echo \"start $*\" >> \"$log\"\n"
                            "while :; do sleep 0.05; done\n")
         fake_pw.chmod(0o755)
@@ -558,34 +562,38 @@ class BridgeTest(unittest.TestCase):
             time.sleep(0.2)
         self.fail(op + " never came: " + str([e["op"] for e in self.page_log()[since:]][-10:]))
 
-    def test_a_grown_page_that_is_paused_is_swapped_for_a_fresh_one(self):
+    def test_a_grown_page_that_is_paused_is_left_alone(self):
+        # A reload brings the paused song back in the page: on an AirPlay
+        # speaker that opened a session in the middle of the night.
         c = self.start(**self.RECYCLE)
         self.wait_ready(c)
-        c.call("volume", {"level": 30})
-        c.call("seek", {"seconds": 42})
         c.call("transport", {"action": "pause"})
-        c.events.clear()
         (self.profile / "fake-heap-mb").write_text("500")
-        saved = self.wait_op("session.restore")
-        self.assertEqual((saved["position"], saved["playing"], saved["volume"]), (42, False, 30))
-        steps = [e["args"].get("url", e["op"]) for e in self.page_log() if e["op"] in ("navigate", "ServiceWorker.stopAllWorkers")]
-        # the worker would keep the old renderer alive and get the app back
-        self.assertEqual(steps[-3:], ["about:blank", "ServiceWorker.stopAllWorkers", "https://music.youtube.com/"])
-        # The blank page in between is never shown as signed out.
-        time.sleep(0.5)
-        self.assertFalse([m for m in c.events if m["event"] == "account" and not m["data"].get("signedIn")], c.events)
+        time.sleep(4)
+        ops = [e["op"] for e in self.page_log()]
+        self.assertNotIn("session.save", ops)
+        self.assertNotIn("navigate", ops)
 
     def test_a_grown_page_that_is_playing_waits_for_the_next_song(self):
         c = self.start(**self.RECYCLE)
         self.wait_ready(c)
+        c.call("volume", {"level": 30})
         (self.profile / "fake-heap-mb").write_text("500")
         self.wait_op("session.arm")
         time.sleep(2)
         self.assertFalse([e for e in self.page_log() if e["op"] == "navigate"], "recycled mid-song")
         mark = len(self.page_log())
+        c.events.clear()
         c.call("transport", {"action": "next"})
         saved = self.wait_op("session.restore", since=mark)
-        self.assertEqual((saved["videoId"], saved["position"], saved["playing"]), ("NNNNNNNNNNN", 0, True))
+        self.assertEqual((saved["videoId"], saved["position"], saved["playing"], saved["volume"]), ("NNNNNNNNNNN", 0, True, 30))
+        steps = [e["args"].get("url", e["op"]) for e in self.page_log() if e["op"] in ("navigate", "ServiceWorker.stopAllWorkers")]
+        # the worker would keep the old renderer alive and get the app back
+        self.assertEqual(steps[-3:], ["about:blank", "ServiceWorker.stopAllWorkers", "https://music.youtube.com/"])
+        # The blank page in between is never shown (the fake is signed out:
+        # what must not show is an account off the app).
+        time.sleep(0.5)
+        self.assertFalse([m for m in c.events if m["event"] == "account" and m["data"].get("host") != "music.youtube.com"], c.events)
 
     def test_a_song_stopped_for_a_recycle_that_fails_plays_on(self):
         c = self.start(**self.RECYCLE)
@@ -601,10 +609,9 @@ class BridgeTest(unittest.TestCase):
     def test_a_page_just_loaded_is_left_alone(self):
         c = self.start(**dict(self.RECYCLE, SOLFA_RECYCLE_MIN_AGE="600"))
         self.wait_ready(c)
-        c.call("transport", {"action": "pause"})
         (self.profile / "fake-heap-mb").write_text("500")
         time.sleep(4)
-        self.assertNotIn("session.save", [e["op"] for e in self.page_log()])
+        self.assertNotIn("session.arm", [e["op"] for e in self.page_log()])
 
     def test_a_closed_engine_forgets_its_song(self):
         c = self.start()
@@ -618,7 +625,6 @@ class BridgeTest(unittest.TestCase):
     def test_a_small_page_is_left_alone(self):
         c = self.start(**self.RECYCLE)
         self.wait_ready(c)
-        c.call("transport", {"action": "pause"})
         time.sleep(4)
         ops = [e["op"] for e in self.page_log()]
         self.assertNotIn("session.save", ops)
@@ -637,20 +643,21 @@ class BridgeTest(unittest.TestCase):
         self.fake_renderer(500)
         c = self.start(**env)
         self.wait_ready(c)
-        c.call("transport", {"action": "pause"})
         time.sleep(4)
-        self.assertNotIn("session.save", [e["op"] for e in self.page_log()], "under the limit")
+        self.assertNotIn("session.arm", [e["op"] for e in self.page_log()], "under the limit")
         self.fake_renderer(900)
-        self.wait_op("session.restore")
+        self.wait_op("session.arm")
+        mark = len(self.page_log())
+        c.call("transport", {"action": "next"})
+        self.wait_op("session.restore", since=mark)
 
     def test_a_big_process_of_another_browser_does_not_count(self):
         env = dict(self.RECYCLE, SOLFA_RECYCLE_HEAP_MB="100000", SOLFA_RECYCLE_RSS_MB="800", SOLFA_PROC_ROOT=str(self.tmp / "proc"))
         self.fake_renderer(2000, other_profile=True)
         c = self.start(**env)
         self.wait_ready(c)
-        c.call("transport", {"action": "pause"})
         time.sleep(4)
-        self.assertNotIn("session.save", [e["op"] for e in self.page_log()])
+        self.assertNotIn("session.arm", [e["op"] for e in self.page_log()])
 
     def test_renderer_mb_is_the_biggest_renderer_of_this_engine(self):
         b = PureTest.load()
@@ -1680,7 +1687,7 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         d = r["data"]
         self.assertEqual((d["chosen"], d["found"], d["current"], d["latencyMs"]),
-                         ("raop_sink.Sonos-F0F6C1878B22.local", True, self.SONOS, 1750))
+                         ("raop_sink.Sonos-F0F6C1878B22.local", True, self.SONOS, 750))
         self.assertEqual([o["label"] for o in d["outputs"]], ["Speaker", "Salon"])
         # (The fake never moves the stream: the same route may be set again.)
         self.assertEqual(set(self.meta_calls()), {"92 target.object 1614 Spa:Id"}, "the user's own Chromium (77) is left alone")
@@ -1693,6 +1700,69 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.finder_calls(), ["start", "stop"])
         conf = (self.rt / "solfa" / "raop-discover.conf").read_text()
         self.assertIn('node.group = "pipewire.dummy"', conf, "the speaker keeps one clock")
+        self.assertIn("raop.latency.ms = 500", conf)
+        self.assertIn("session.suspend-timeout-seconds = 600", conf, "a resumed song needs no new session")
+
+    def test_on_a_speaker_solfas_volume_is_the_speakers(self):
+        self.pipewire()
+        c = self.start()
+        self.wait_ready(c)
+        c.call("volume", {"level": 40})  # the page, on the computer
+        mark = len(self.page_log())
+        c.call("audio.set", {"output": self.SONOS})
+        self.pipewire(engine_on=1614)
+        # A first speaker gets 30 %; the page plays at full level.
+        self.assertIn("set-sink-volume " + self.SONOS + " 30%", self.pactl_calls())
+        self.assertEqual(self.wait_op("volume", since=mark), {"level": 100})
+        r = c.call("volume", {"level": 55})
+        self.assertEqual(r["data"], {"volume": 55, "muted": False})
+        self.assertEqual(self.pactl_calls()[-2:], ["set-sink-volume " + self.SONOS + " 55%", "set-sink-mute " + self.SONOS + " 0"])
+        self.assertEqual([e["args"] for e in self.page_log()[mark:] if e["op"] == "volume"], [{"level": 100}], "never the page's")
+        self.assertEqual(c.call("hello")["data"]["player"]["volume"], 55, "the shell sees the speaker's volume")
+        c.call("mute", {"muted": True})
+        self.assertEqual(self.pactl_calls()[-1], "set-sink-mute " + self.SONOS + " 1")
+        c.call("mute", {"muted": False})
+        # Off the speaker, the page gets its 40 back; the speaker's 55 is kept for next time.
+        mark = len(self.page_log())
+        c.call("audio.set", {"output": ""})
+        self.assertEqual(self.wait_op("volume", since=mark), {"level": 40})
+        saved = json.loads((self.tmp / "state" / "speakers.json").read_text())
+        self.assertEqual(saved, {"volumes": {"raop_sink.Sonos-F0F6C1878B22.local": {"volume": 55, "muted": False}}, "page": None})
+
+    def drop(self):
+        os.kill(int(self.finder_pid.read_text()), signal.SIGUSR1)
+
+    def test_a_speaker_that_ends_the_session_pauses_solfa(self):
+        self.pipewire(engine_on=1614)
+        c = self.start()
+        self.wait_ready(c)
+        c.call("audio.set", {"output": self.SONOS})
+        self.assertTrue(c.call("hello")["data"]["player"]["playing"])
+        mark = len(self.page_log())
+        self.drop()
+        self.assertEqual(self.wait_op("transport", since=mark), {"action": "pause"})
+        ev = c.wait_event(lambda m: m.get("event") == "audio" and m["data"].get("dropAt"), timeout=10)
+        self.assertGreater(ev["data"]["dropAt"], 0)
+        # A fresh session for the next play: discovery starts again.
+        end = time.time() + 5
+        while time.time() < end and self.finder_calls().count("start") < 2:
+            time.sleep(0.2)
+        self.assertEqual(self.finder_calls(), ["start", "stop", "start"])
+
+    def test_a_session_ended_while_paused_pauses_nothing(self):
+        self.pipewire(engine_on=1614)
+        c = self.start()
+        self.wait_ready(c)
+        c.call("audio.set", {"output": self.SONOS})
+        c.call("transport", {"action": "pause"})
+        mark = len(self.page_log())
+        self.drop()
+        end = time.time() + 5
+        while time.time() < end and self.finder_calls().count("start") < 2:
+            time.sleep(0.2)
+        self.assertEqual(self.finder_calls(), ["start", "stop", "start"])
+        self.assertEqual([e for e in self.page_log()[mark:] if e["op"] == "transport"], [])
+        self.assertEqual(c.call("audio.watch", {"open": False})["data"]["dropAt"], 0, "nothing to say")
 
     def test_back_to_the_default_clears_the_route_even_while_the_speaker_is_away(self):
         # The Sonos went away and the stream fell back to the speaker by
@@ -2453,7 +2523,7 @@ class PureTest(unittest.TestCase):
         self.assertEqual([(o["label"], o["kind"]) for o in outs],
                          [("HDMI 1", "local"), ("Speaker", "local"), ("WH-1000XM4", "bluetooth"), ("Salon", "airplay")])
         # Only AirPlay adds a delay the engine is not told about: RAOP's own plus PipeWire's buffer.
-        self.assertEqual([o["latencyMs"] for o in outs], [0, 0, 0, 1750])
+        self.assertEqual([o["latencyMs"] for o in outs], [0, 0, 0, 750])
         self.assertEqual(self.b.audio_outputs("nonsense"), [])
 
     def test_engine_streams_are_told_apart_by_their_audio_id(self):
